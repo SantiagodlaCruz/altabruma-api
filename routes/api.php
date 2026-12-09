@@ -9,6 +9,7 @@ use App\Http\Controllers\Api\V1\Storefront\CartController;
 use App\Http\Controllers\Api\V1\Storefront\CatalogLookupController;
 use App\Http\Controllers\Api\V1\Storefront\CheckoutController;
 use App\Http\Controllers\Api\V1\Storefront\OrderTrackingController;
+use App\Http\Controllers\Api\V1\Storefront\PostalCodeController;
 use App\Http\Controllers\Api\V1\Storefront\ProductController;
 use App\Http\Controllers\Api\V1\Webhooks\CheqpayWebhookController;
 use App\Http\Controllers\Api\V1\Webhooks\MercadoPagoWebhookController;
@@ -35,6 +36,7 @@ Route::prefix('v1')->group(function () {
         Route::get('/origins', [CatalogLookupController::class, 'origins']);
         Route::get('/grind-types', [CatalogLookupController::class, 'grindTypes']);
         Route::get('/categories', [CatalogLookupController::class, 'categories']);
+        Route::get('/postal-codes/{postalCode}', [PostalCodeController::class, 'show']);
     });
 
     // 3. Carrito de Compras (Guest Checkout o Usuarios)
