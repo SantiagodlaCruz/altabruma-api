@@ -120,6 +120,20 @@ class PermissionAndRoleSeeder extends Seeder
         );
 
         $superAdmin->assignRole($superAdminRole);
+
+        // 5. Usuario Cliente Demo Inicial
+        $demoCustomer = User::firstOrCreate(
+            ['email' => 'cliente@altabruma.mx'],
+            [
+                'name' => 'Santiago De La Cruz (Demo)',
+                'password' => Hash::make('Password123!'),
+                'phone' => '5512345678',
+                'is_active' => true,
+                'email_verified_at' => now(),
+            ]
+        );
+
+        $demoCustomer->assignRole($customerRole);
     }
 }
 
