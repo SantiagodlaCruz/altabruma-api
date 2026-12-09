@@ -5,9 +5,13 @@ declare(strict_types=1);
 use App\Http\Controllers\Api\V1\Admin\CoffeeBatchController;
 use App\Http\Controllers\Api\V1\Admin\InventoryController;
 use App\Http\Controllers\Api\V1\Auth\AuthController;
+use App\Http\Controllers\Api\V1\Storefront\AccountAddressController;
+use App\Http\Controllers\Api\V1\Storefront\AccountPaymentMethodController;
+use App\Http\Controllers\Api\V1\Storefront\AccountProfileController;
 use App\Http\Controllers\Api\V1\Storefront\CartController;
 use App\Http\Controllers\Api\V1\Storefront\CatalogLookupController;
 use App\Http\Controllers\Api\V1\Storefront\CheckoutController;
+use App\Http\Controllers\Api\V1\Storefront\CustomerOrderController;
 use App\Http\Controllers\Api\V1\Storefront\OrderTrackingController;
 use App\Http\Controllers\Api\V1\Storefront\PostalCodeController;
 use App\Http\Controllers\Api\V1\Storefront\ProductController;
@@ -55,6 +59,27 @@ Route::prefix('v1')->group(function () {
     });
 
     Route::get('/orders/track/{publicTrackingToken}', [OrderTrackingController::class, 'show']);
+
+    Route::middleware('auth:sanctum')->prefix('orders')->group(function () {
+        Route::get('/', [CustomerOrderController::class, 'index']);
+        Route::get('/{orderNumber}', [CustomerOrderController::class, 'show']);
+    });
+
+    Route::middleware('auth:sanctum')->prefix('account')->group(function () {
+        Route::patch('/profile', [AccountProfileController::class, 'updateProfile']);
+        Route::patch('/password', [AccountProfileController::class, 'updatePassword']);
+
+        Route::get('/addresses', [AccountAddressController::class, 'index']);
+        Route::post('/addresses', [AccountAddressController::class, 'store']);
+        Route::patch('/addresses/{address}', [AccountAddressController::class, 'update']);
+        Route::post('/addresses/{address}/default', [AccountAddressController::class, 'setDefault']);
+        Route::delete('/addresses/{address}', [AccountAddressController::class, 'destroy']);
+
+        Route::get('/payment-methods', [AccountPaymentMethodController::class, 'index']);
+        Route::post('/payment-methods', [AccountPaymentMethodController::class, 'store']);
+        Route::post('/payment-methods/{paymentMethod}/default', [AccountPaymentMethodController::class, 'setDefault']);
+        Route::delete('/payment-methods/{paymentMethod}', [AccountPaymentMethodController::class, 'destroy']);
+    });
 
     // 5. Webhooks Asíncronos e Idempotentes de Pasarelas
     Route::prefix('webhooks')->group(function () {
