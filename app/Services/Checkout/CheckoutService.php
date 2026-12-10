@@ -11,6 +11,7 @@ use App\DTOs\Checkout\CheckoutRequestDTO;
 use App\DTOs\Checkout\PaymentIntentResultDTO;
 use App\Enums\OrderStatusEnum;
 use App\Enums\OrderTypeEnum;
+use App\Enums\PaymentMethodTypeEnum;
 use App\Events\OrderPlaced;
 use App\Models\Cart;
 use App\Models\CustomerPaymentMethod;
@@ -37,6 +38,21 @@ class CheckoutService
     {
         if ($cart->items->isEmpty()) {
             throw ValidationException::withMessages(['cart' => ['El carrito de compras está vacío.']]);
+        }
+
+        $hasSubscriptionItems = $cart->items->contains(fn ($item) => (bool) $item->is_subscription);
+        if ($hasSubscriptionItems) {
+            if (! $user) {
+                throw ValidationException::withMessages([
+                    'subscription' => ['Para adquirir una suscripción es obligatorio iniciar sesión o crear una cuenta.'],
+                ]);
+            }
+
+            if ($dto->paymentMethodType !== PaymentMethodTypeEnum::Card) {
+                throw ValidationException::withMessages([
+                    'payment_method_type' => ['Las suscripciones solo pueden pagarse con tarjeta de crédito o débito (no se admite SPEI ni OXXO).'],
+                ]);
+            }
         }
 
         return DB::transaction(function () use ($cart, $dto, $user) {

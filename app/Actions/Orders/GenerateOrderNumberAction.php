@@ -12,7 +12,7 @@ class GenerateOrderNumberAction
     public function execute(): string
     {
         $year = date('Y');
-        $prefix = "CAF-{$year}-";
+        $prefix = "ALT-{$year}-";
 
         return DB::transaction(function () use ($prefix) {
             $latestOrder = Order::where('order_number', 'like', "{$prefix}%")

@@ -26,6 +26,8 @@ class Subscription extends Model
         'payment_gateway',
         'customer_payment_method_id',
         'failed_attempts_count',
+        'completed_cycles_count',
+        'discount_starts_at_cycle',
         'paused_until',
         'cancelled_at',
         'cancellation_reason',
@@ -50,6 +52,8 @@ class Subscription extends Model
             'paused_until' => 'date',
             'cancelled_at' => 'datetime',
             'failed_attempts_count' => 'integer',
+            'completed_cycles_count' => 'integer',
+            'discount_starts_at_cycle' => 'integer',
         ];
     }
 

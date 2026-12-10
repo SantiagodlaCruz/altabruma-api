@@ -8,6 +8,7 @@ use App\Http\Controllers\Api\V1\Auth\AuthController;
 use App\Http\Controllers\Api\V1\Storefront\AccountAddressController;
 use App\Http\Controllers\Api\V1\Storefront\AccountPaymentMethodController;
 use App\Http\Controllers\Api\V1\Storefront\AccountProfileController;
+use App\Http\Controllers\Api\V1\Storefront\AccountSubscriptionController;
 use App\Http\Controllers\Api\V1\Storefront\CartController;
 use App\Http\Controllers\Api\V1\Storefront\CatalogLookupController;
 use App\Http\Controllers\Api\V1\Storefront\CheckoutController;
@@ -18,6 +19,7 @@ use App\Http\Controllers\Api\V1\Storefront\ProductController;
 use App\Http\Controllers\Api\V1\Webhooks\CheqpayWebhookController;
 use App\Http\Controllers\Api\V1\Webhooks\MercadoPagoWebhookController;
 use App\Http\Controllers\Api\V1\Webhooks\StripeWebhookController;
+use App\Http\Middleware\OptionalSanctumAuth;
 use Illuminate\Support\Facades\Route;
 
 Route::prefix('v1')->group(function () {
@@ -33,29 +35,31 @@ Route::prefix('v1')->group(function () {
         });
     });
 
-    // 2. Catálogo Público Storefront
-    Route::prefix('catalog')->group(function () {
-        Route::get('/products', [ProductController::class, 'index']);
-        Route::get('/products/{slug}', [ProductController::class, 'show']);
-        Route::get('/origins', [CatalogLookupController::class, 'origins']);
-        Route::get('/grind-types', [CatalogLookupController::class, 'grindTypes']);
-        Route::get('/categories', [CatalogLookupController::class, 'categories']);
-        Route::get('/postal-codes/{postalCode}', [PostalCodeController::class, 'show']);
-    });
+    Route::middleware(OptionalSanctumAuth::class)->group(function () {
+        // 2. Catálogo Público Storefront
+        Route::prefix('catalog')->group(function () {
+            Route::get('/products', [ProductController::class, 'index']);
+            Route::get('/products/{slug}', [ProductController::class, 'show']);
+            Route::get('/origins', [CatalogLookupController::class, 'origins']);
+            Route::get('/grind-types', [CatalogLookupController::class, 'grindTypes']);
+            Route::get('/categories', [CatalogLookupController::class, 'categories']);
+            Route::get('/postal-codes/{postalCode}', [PostalCodeController::class, 'show']);
+        });
 
-    // 3. Carrito de Compras (Guest Checkout o Usuarios)
-    Route::prefix('cart')->group(function () {
-        Route::get('/', [CartController::class, 'index']);
-        Route::post('/items', [CartController::class, 'addItem']);
-        Route::patch('/items/{id}', [CartController::class, 'updateItem']);
-        Route::delete('/items/{id}', [CartController::class, 'removeItem']);
-        Route::post('/coupon', [CartController::class, 'applyCoupon']);
-        Route::delete('/coupon', [CartController::class, 'removeCoupon']);
-    });
+        // 3. Carrito de Compras (Guest Checkout o Usuarios)
+        Route::prefix('cart')->group(function () {
+            Route::get('/', [CartController::class, 'index']);
+            Route::post('/items', [CartController::class, 'addItem']);
+            Route::patch('/items/{id}', [CartController::class, 'updateItem']);
+            Route::delete('/items/{id}', [CartController::class, 'removeItem']);
+            Route::post('/coupon', [CartController::class, 'applyCoupon']);
+            Route::delete('/coupon', [CartController::class, 'removeCoupon']);
+        });
 
-    // 4. Checkout y Pedidos Storefront
-    Route::prefix('checkout')->group(function () {
-        Route::post('/place-order', [CheckoutController::class, 'placeOrder']);
+        // 4. Checkout y Pedidos Storefront
+        Route::prefix('checkout')->group(function () {
+            Route::post('/place-order', [CheckoutController::class, 'placeOrder']);
+        });
     });
 
     Route::get('/orders/track/{publicTrackingToken}', [OrderTrackingController::class, 'show']);
@@ -79,6 +83,13 @@ Route::prefix('v1')->group(function () {
         Route::post('/payment-methods', [AccountPaymentMethodController::class, 'store']);
         Route::post('/payment-methods/{paymentMethod}/default', [AccountPaymentMethodController::class, 'setDefault']);
         Route::delete('/payment-methods/{paymentMethod}', [AccountPaymentMethodController::class, 'destroy']);
+
+        Route::get('/subscriptions', [AccountSubscriptionController::class, 'index']);
+        Route::post('/subscriptions', [AccountSubscriptionController::class, 'store']);
+        Route::patch('/subscriptions/{subscription}', [AccountSubscriptionController::class, 'update']);
+        Route::post('/subscriptions/{subscription}/pause', [AccountSubscriptionController::class, 'pause']);
+        Route::post('/subscriptions/{subscription}/resume', [AccountSubscriptionController::class, 'resume']);
+        Route::post('/subscriptions/{subscription}/cancel', [AccountSubscriptionController::class, 'cancel']);
     });
 
     // 5. Webhooks Asíncronos e Idempotentes de Pasarelas

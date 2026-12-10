@@ -7,6 +7,7 @@ namespace App\Services\Catalog;
 use App\Models\PriceListVariantTier;
 use App\Models\ProductVariant;
 use App\Models\User;
+use App\Services\Subscriptions\SubscriptionEligibilityService;
 
 class PricingService
 {
@@ -54,12 +55,17 @@ class PricingService
             }
         }
 
-        // 2. Si no es B2B y es suscripción recurrente, aplicar descuento de suscripción del producto
+        // 2. Si no es B2B y es suscripción recurrente, aplicar descuento de suscripción del producto solo si es elegible en 1.ª entrega
         if (! $isB2bPrice && $isSubscription && $variant->product) {
-            $subDiscount = (float) $variant->product->subscription_discount_percent;
-            if ($subDiscount > 0) {
-                $discountPercent = $subDiscount;
-                $unitPrice = round($basePrice * (1 - ($subDiscount / 100)), 2);
+            $eligibleForFirstCycleDiscount = app(SubscriptionEligibilityService::class)
+                ->isEligibleForFirstCycleDiscount($user);
+
+            if ($eligibleForFirstCycleDiscount) {
+                $subDiscount = (float) $variant->product->subscription_discount_percent;
+                if ($subDiscount > 0) {
+                    $discountPercent = $subDiscount;
+                    $unitPrice = round($basePrice * (1 - ($subDiscount / 100)), 2);
+                }
             }
         }
 

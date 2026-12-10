@@ -11,6 +11,7 @@ use App\Models\Cart;
 use App\Models\InventoryItem;
 use App\Models\Order;
 use App\Models\ProductVariant;
+use App\Models\User;
 use Database\Seeders\DatabaseSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Str;
@@ -197,6 +198,63 @@ class CartAndCheckoutTest extends TestCase
 
         // El pedido no cambia ni se duplican pagos
         $this->assertEquals(1, $order->payments()->count());
+    }
+
+    public function test_authenticated_user_can_add_update_remove_cart_items_and_checkout(): void
+    {
+        $user = User::factory()->create(['email' => 'carrito-auth@example.com']);
+        $user->assignRole('customer');
+        $token = $user->createToken('test')->plainTextToken;
+
+        $variant = ProductVariant::where('sku', 'ALT-CHIA-250G-WHL')->firstOrFail();
+
+        // 1. Agregar producto con Bearer token (sin X-Guest-Cart-Token)
+        $addResponse = $this->withToken($token)->postJson('/api/v1/cart/items', [
+            'product_variant_id' => $variant->id,
+            'quantity' => 1,
+        ]);
+
+        $addResponse->assertStatus(201)
+            ->assertJsonPath('cart.items_count', 1);
+
+        $itemId = $addResponse->json('cart.totals.lines.0.cart_item_id');
+        $this->assertNotNull($itemId);
+
+        // 2. Incrementar cantidad desde la bolsa
+        $updateResponse = $this->withToken($token)->patchJson("/api/v1/cart/items/{$itemId}", [
+            'quantity' => 2,
+        ]);
+
+        $updateResponse->assertStatus(200)
+            ->assertJsonPath('cart.items_count', 2);
+
+        // 3. Realizar checkout autenticado sin campos guest_*
+        $checkoutResponse = $this->withToken($token)->postJson('/api/v1/checkout/place-order', [
+            'gateway' => 'stripe',
+            'payment_method_type' => 'spei_transfer',
+            'shipping_address' => [
+                'recipient_name' => $user->name,
+                'recipient_phone' => '9611234567',
+                'street' => 'Av. Central Poniente',
+                'ext_number' => '124',
+                'neighborhood' => 'Centro',
+                'city' => 'Tuxtla Gutiérrez',
+                'state_code' => 'CHIS',
+                'state_name' => 'Chiapas',
+                'postal_code' => '29000',
+            ],
+        ]);
+
+        $checkoutResponse->assertStatus(201)
+            ->assertJsonPath('order.is_guest_order', false);
+
+        $orderNumber = $checkoutResponse->json('order.order_number');
+        $this->assertMatchesRegularExpression('/^ALT-\d{4}-\d{5}$/', $orderNumber);
+        $this->assertDatabaseHas('orders', [
+            'order_number' => $orderNumber,
+            'user_id' => $user->id,
+            'is_guest_order' => false,
+        ]);
     }
 }
 

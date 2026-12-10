@@ -25,7 +25,10 @@ class CartService
     public function resolveCart(?User $user = null, ?string $guestToken = null): Cart
     {
         if ($user) {
-            $cart = Cart::where('user_id', $user->id)->latest()->first();
+            $cart = Cart::where('user_id', $user->id)
+                ->whereNull('converted_order_id')
+                ->latest()
+                ->first();
             if ($cart) {
                 return $cart->loadMissing(['items.variant.product.coffeeOrigin', 'items.variant.grindType', 'coupon']);
             }
@@ -37,7 +40,10 @@ class CartService
         }
 
         if ($guestToken) {
-            $cart = Cart::where('guest_token', $guestToken)->latest()->first();
+            $cart = Cart::where('guest_token', $guestToken)
+                ->whereNull('converted_order_id')
+                ->latest()
+                ->first();
             if ($cart) {
                 return $cart->loadMissing(['items.variant.product.coffeeOrigin', 'items.variant.grindType', 'coupon']);
             }
@@ -56,6 +62,20 @@ class CartService
 
         if (! $variant->is_active) {
             throw ValidationException::withMessages(['variant' => ['Esta presentación de café no está disponible actualmente.']]);
+        }
+
+        if ($dto->isSubscription) {
+            if (! $user) {
+                throw ValidationException::withMessages([
+                    'subscription' => ['Las suscripciones requieren iniciar sesión o crear una cuenta en ALTABRUMA.'],
+                ]);
+            }
+
+            if (! $variant->product?->allow_subscription) {
+                throw ValidationException::withMessages([
+                    'subscription' => ['Este producto no está disponible para compra por suscripción.'],
+                ]);
+            }
         }
 
         // Validar stock disponible preliminar

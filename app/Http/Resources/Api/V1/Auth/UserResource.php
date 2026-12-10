@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Http\Resources\Api\V1\Auth;
 
+use App\Services\Subscriptions\SubscriptionEligibilityService;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
 
@@ -27,6 +28,7 @@ class UserResource extends JsonResource
             ] : null,
             'roles' => $this->getRoleNames(),
             'permissions' => $this->getAllPermissions()->pluck('name'),
+            'subscription_eligibility' => app(SubscriptionEligibilityService::class)->evaluate($this->resource),
         ];
     }
 }
