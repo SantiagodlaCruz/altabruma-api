@@ -2,6 +2,8 @@
 
 declare(strict_types=1);
 
+use App\Http\Controllers\Api\V1\Admin\AdminCustomerController;
+use App\Http\Controllers\Api\V1\Admin\AdminOrderController;
 use App\Http\Controllers\Api\V1\Admin\CoffeeBatchController;
 use App\Http\Controllers\Api\V1\Admin\InventoryController;
 use App\Http\Controllers\Api\V1\Auth\AuthController;
@@ -102,6 +104,24 @@ Route::prefix('v1')->group(function () {
 
     // 6. Panel de Administración y Operación
     Route::prefix('admin')->middleware(['auth:sanctum'])->group(function () {
+        // Gestión de Pedidos (Exclusivo super_admin y admin)
+        Route::middleware(['role:super_admin|admin'])->prefix('orders')->group(function () {
+            Route::get('/', [AdminOrderController::class, 'index'])->middleware('permission:orders.view_all');
+            Route::get('/{order}', [AdminOrderController::class, 'show'])->middleware('permission:orders.view_all');
+            Route::patch('/{order}/status', [AdminOrderController::class, 'updateStatus'])->middleware('permission:orders.update_status');
+            Route::patch('/{order}/notes', [AdminOrderController::class, 'updateNotes'])->middleware('permission:orders.update_status');
+            Route::post('/{order}/manual-shipment', [AdminOrderController::class, 'registerManualShipment'])->middleware('permission:shipping.register_manual_guide');
+        });
+
+        // Gestión de Clientes (Exclusivo super_admin y admin)
+        Route::middleware(['role:super_admin|admin'])->prefix('customers')->group(function () {
+            Route::get('/', [AdminCustomerController::class, 'index'])->middleware('permission:access.manage_users');
+            Route::get('/guests', [AdminCustomerController::class, 'guests'])->middleware('permission:access.manage_users');
+            Route::get('/{user}', [AdminCustomerController::class, 'show'])->middleware('permission:access.manage_users');
+            Route::patch('/{user}/status', [AdminCustomerController::class, 'updateStatus'])->middleware('permission:access.manage_users');
+            Route::patch('/{user}/role', [AdminCustomerController::class, 'updateRole'])->middleware('permission:access.manage_users');
+        });
+
         // Inventario y Tueste
         Route::prefix('inventory')->group(function () {
             Route::get('/items', [InventoryController::class, 'items'])->middleware('permission:inventory.view');

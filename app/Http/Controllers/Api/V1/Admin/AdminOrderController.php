@@ -1,0 +1,538 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Http\Controllers\Api\V1\Admin;
+
+use App\Actions\Inventory\CommitOrderStockAction;
+use App\Actions\Inventory\ReleaseReservedStockAction;
+use App\Actions\Orders\ConfirmOrderPaymentAction;
+use App\Enums\OrderStatusEnum;
+use App\Enums\PaymentMethodTypeEnum;
+use App\Enums\PaymentStatusEnum;
+use App\Enums\ShipmentProviderTypeEnum;
+use App\Enums\ShipmentStatusEnum;
+use App\Http\Controllers\Controller;
+use App\Models\Order;
+use App\Models\OrderItem;
+use App\Models\OrderStatusHistory;
+use App\Models\Payment;
+use App\Models\Shipment;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
+use Illuminate\Validation\Rule;
+
+class AdminOrderController extends Controller
+{
+    public function index(Request $request): JsonResponse
+    {
+        $query = Order::query()
+            ->with(['user', 'items', 'payments', 'shipments', 'subscription'])
+            ->latest('id');
+
+        if ($request->filled('status')) {
+            $status = OrderStatusEnum::tryFrom((string) $request->string('status'));
+            if ($status) {
+                $query->where('status', $status->value);
+            }
+        }
+
+        if ($request->filled('payment_method_type')) {
+            $methodType = PaymentMethodTypeEnum::tryFrom((string) $request->string('payment_method_type'));
+            if ($methodType) {
+                $query->whereHas('payments', fn ($q) => $q->where('payment_method_type', $methodType->value));
+            }
+        }
+
+        if ($request->filled('order_type')) {
+            $query->where('order_type', (string) $request->string('order_type'));
+        }
+
+        if ($request->filled('search')) {
+            $search = trim((string) $request->string('search'));
+            $query->where(function ($q) use ($search): void {
+                $q->where('order_number', 'like', "%{$search}%")
+                    ->orWhere('guest_name', 'like', "%{$search}%")
+                    ->orWhere('guest_email', 'like', "%{$search}%")
+                    ->orWhereHas('user', function ($uq) use ($search): void {
+                        $uq->where('name', 'like', "%{$search}%")
+                            ->orWhere('email', 'like', "%{$search}%");
+                    });
+            });
+        }
+
+        $perPage = min(max((int) $request->integer('per_page', 15), 1), 50);
+        $paginated = $query->paginate($perPage);
+
+        $orders = collect($paginated->items())
+            ->map(fn (Order $order): array => $this->formatOrderListItem($order))
+            ->values();
+
+        return response()->json([
+            'orders' => $orders,
+            'meta' => [
+                'current_page' => $paginated->currentPage(),
+                'last_page' => $paginated->lastPage(),
+                'per_page' => $paginated->perPage(),
+                'total' => $paginated->total(),
+            ],
+            'summary' => [
+                'total_orders' => Order::count(),
+                'pending_payment' => Order::where('status', OrderStatusEnum::PendingPayment->value)->count(),
+                'in_progress' => Order::whereIn('status', [
+                    OrderStatusEnum::PaymentConfirmed->value,
+                    OrderStatusEnum::InRoastingGrind->value,
+                    OrderStatusEnum::ReadyForPickup->value,
+                ])->count(),
+                'shipped' => Order::where('status', OrderStatusEnum::Shipped->value)->count(),
+                'delivered' => Order::where('status', OrderStatusEnum::Delivered->value)->count(),
+                'cancelled' => Order::whereIn('status', [
+                    OrderStatusEnum::Cancelled->value,
+                    OrderStatusEnum::Refunded->value,
+                ])->count(),
+                'gross_revenue_paid_mxn' => (float) Order::whereNotNull('paid_at')
+                    ->whereNotIn('status', [OrderStatusEnum::Cancelled->value, OrderStatusEnum::Refunded->value])
+                    ->sum('grand_total_mxn'),
+            ],
+        ]);
+    }
+
+    public function show(Order $order): JsonResponse
+    {
+        $order->load([
+            'user',
+            'items.assignedBatch',
+            'payments',
+            'shipments.trackingEvents',
+            'statusHistories.changedBy',
+            'subscription',
+        ]);
+
+        return response()->json([
+            'order' => $this->formatOrderDetail($order),
+        ]);
+    }
+
+    public function updateStatus(
+        Request $request,
+        Order $order,
+        ConfirmOrderPaymentAction $confirmPaymentAction,
+        ReleaseReservedStockAction $releaseStockAction,
+        CommitOrderStockAction $commitStockAction,
+    ): JsonResponse {
+        $validated = $request->validate([
+            'status' => ['required', Rule::in(OrderStatusEnum::values())],
+            'comment' => ['nullable', 'string', 'max:500'],
+            'is_visible_to_customer' => ['sometimes', 'boolean'],
+            'internal_admin_notes' => ['nullable', 'string', 'max:2000'],
+        ], [
+            'status.required' => 'Selecciona un estado válido para el pedido.',
+            'status.in' => 'El estado seleccionado no es válido.',
+        ]);
+
+        $newStatus = OrderStatusEnum::from((string) $validated['status']);
+        $isVisible = (bool) ($validated['is_visible_to_customer'] ?? true);
+        $comment = ! empty($validated['comment']) ? trim((string) $validated['comment']) : null;
+        $adminUser = $request->user();
+
+        DB::transaction(function () use (
+            $order,
+            $newStatus,
+            $comment,
+            $isVisible,
+            $validated,
+            $adminUser,
+            $confirmPaymentAction,
+            $releaseStockAction,
+            $commitStockAction,
+        ): void {
+            /** @var Order $lockedOrder */
+            $lockedOrder = Order::with(['items', 'payments'])->whereKey($order->id)->lockForUpdate()->firstOrFail();
+            $previousStatus = $lockedOrder->status;
+
+            if (array_key_exists('internal_admin_notes', $validated)) {
+                $lockedOrder->internal_admin_notes = $validated['internal_admin_notes'] !== null
+                    ? trim((string) $validated['internal_admin_notes'])
+                    : null;
+            }
+
+            if ($previousStatus === OrderStatusEnum::PendingPayment && $newStatus === OrderStatusEnum::PaymentConfirmed) {
+                if ($lockedOrder->internal_admin_notes !== $order->internal_admin_notes) {
+                    $lockedOrder->save();
+                }
+
+                /** @var Payment|null $pendingPayment */
+                $pendingPayment = $lockedOrder->payments()
+                    ->where('status', '!=', PaymentStatusEnum::Succeeded->value)
+                    ->latest('id')
+                    ->first();
+
+                if ($pendingPayment) {
+                    $confirmPaymentAction->execute(
+                        payment: $pendingPayment,
+                        gatewayChargeId: $pendingPayment->gateway_charge_id ?? ('adm_' . Str::lower(Str::random(12))),
+                        comment: $comment ?? 'Pago confirmado manualmente por administración.'
+                    );
+
+                    $latestHistory = OrderStatusHistory::where('order_id', $lockedOrder->id)->latest('id')->first();
+                    if ($latestHistory && $adminUser) {
+                        $latestHistory->update([
+                            'is_visible_to_customer' => $isVisible,
+                            'changed_by_user_id' => $adminUser->id,
+                        ]);
+                    }
+
+                    return;
+                }
+
+                $lockedOrder->update([
+                    'status' => OrderStatusEnum::PaymentConfirmed,
+                    'paid_at' => $lockedOrder->paid_at ?? now(),
+                ]);
+                $commitStockAction->execute($lockedOrder);
+
+                OrderStatusHistory::create([
+                    'order_id' => $lockedOrder->id,
+                    'previous_status' => $previousStatus->value,
+                    'new_status' => $newStatus->value,
+                    'comment' => $comment ?? 'Pago confirmado manualmente por administración.',
+                    'is_visible_to_customer' => $isVisible,
+                    'changed_by_user_id' => $adminUser?->id,
+                ]);
+
+                return;
+            }
+
+            if ($newStatus === OrderStatusEnum::Cancelled && $previousStatus === OrderStatusEnum::PendingPayment) {
+                $releaseStockAction->execute(
+                    $lockedOrder,
+                    $comment ?? 'Pedido cancelado manualmente por administración.'
+                );
+
+                $lockedOrder->payments()
+                    ->whereIn('status', [
+                        PaymentStatusEnum::Pending->value,
+                        PaymentStatusEnum::RequiresCustomerAction->value,
+                        PaymentStatusEnum::Processing->value,
+                    ])
+                    ->update(['status' => PaymentStatusEnum::Cancelled->value]);
+
+                $lockedOrder->update([
+                    'status' => OrderStatusEnum::Cancelled,
+                    'cancelled_at' => now(),
+                ]);
+
+                OrderStatusHistory::create([
+                    'order_id' => $lockedOrder->id,
+                    'previous_status' => $previousStatus->value,
+                    'new_status' => $newStatus->value,
+                    'comment' => $comment ?? 'Pedido cancelado por administración.',
+                    'is_visible_to_customer' => $isVisible,
+                    'changed_by_user_id' => $adminUser?->id,
+                ]);
+
+                return;
+            }
+
+            $postPaymentStatuses = [
+                OrderStatusEnum::PaymentConfirmed,
+                OrderStatusEnum::InRoastingGrind,
+                OrderStatusEnum::ReadyForPickup,
+                OrderStatusEnum::Shipped,
+                OrderStatusEnum::Delivered,
+            ];
+
+            $updates = [
+                'status' => $newStatus,
+            ];
+
+            if ($newStatus === OrderStatusEnum::Cancelled && ! $lockedOrder->cancelled_at) {
+                $updates['cancelled_at'] = now();
+            }
+
+            if (in_array($newStatus, $postPaymentStatuses, true) && ! $lockedOrder->paid_at) {
+                $updates['paid_at'] = now();
+            }
+
+            $lockedOrder->update($updates);
+
+            OrderStatusHistory::create([
+                'order_id' => $lockedOrder->id,
+                'previous_status' => $previousStatus->value,
+                'new_status' => $newStatus->value,
+                'comment' => $comment ?? ("Estado actualizado a: {$newStatus->label()}."),
+                'is_visible_to_customer' => $isVisible,
+                'changed_by_user_id' => $adminUser?->id,
+            ]);
+        });
+
+        $fresh = $order->fresh([
+            'user',
+            'items.assignedBatch',
+            'payments',
+            'shipments.trackingEvents',
+            'statusHistories.changedBy',
+            'subscription',
+        ]);
+
+        return response()->json([
+            'message' => 'Estado del pedido actualizado correctamente.',
+            'order' => $this->formatOrderDetail($fresh),
+        ]);
+    }
+
+    public function updateNotes(Request $request, Order $order): JsonResponse
+    {
+        $validated = $request->validate([
+            'internal_admin_notes' => ['nullable', 'string', 'max:2000'],
+        ]);
+
+        $order->update([
+            'internal_admin_notes' => isset($validated['internal_admin_notes'])
+                ? trim((string) $validated['internal_admin_notes'])
+                : null,
+        ]);
+
+        return response()->json([
+            'message' => 'Notas internas actualizadas.',
+            'internal_admin_notes' => $order->internal_admin_notes,
+        ]);
+    }
+
+    public function registerManualShipment(Request $request, Order $order): JsonResponse
+    {
+        $validated = $request->validate([
+            'provider_type' => [
+                'required',
+                Rule::in([
+                    ShipmentProviderTypeEnum::ManualExternalPlatform->value,
+                    ShipmentProviderTypeEnum::LocalOwnDelivery->value,
+                ]),
+            ],
+            'carrier_name' => ['required', 'string', 'max:80'],
+            'tracking_number' => ['required', 'string', 'max:120'],
+            'tracking_url' => ['nullable', 'url', 'max:500'],
+            'notes' => ['nullable', 'string', 'max:500'],
+            'mark_as_shipped' => ['sometimes', 'boolean'],
+        ], [
+            'provider_type.required' => 'Selecciona el tipo de envío.',
+            'carrier_name.required' => 'Ingresa el nombre de la paquetería o mensajería.',
+            'tracking_number.required' => 'Ingresa el número de guía o referencia de rastreo.',
+            'tracking_url.url' => 'El enlace de rastreo debe ser una URL válida (https://...).',
+        ]);
+
+        $markAsShipped = (bool) ($validated['mark_as_shipped'] ?? true);
+        $adminUser = $request->user();
+
+        $shipment = DB::transaction(function () use ($order, $validated, $markAsShipped, $adminUser): Shipment {
+            /** @var Order $lockedOrder */
+            $lockedOrder = Order::whereKey($order->id)->lockForUpdate()->firstOrFail();
+
+            $createdShipment = Shipment::create([
+                'order_id' => $lockedOrder->id,
+                'provider_type' => $validated['provider_type'],
+                'carrier_code' => Str::slug((string) $validated['carrier_name'], '_') ?: 'manual',
+                'carrier_name' => trim((string) $validated['carrier_name']),
+                'service_level_name' => $validated['provider_type'] === ShipmentProviderTypeEnum::LocalOwnDelivery->value
+                    ? 'Entrega Local'
+                    : 'Paquetería Externa',
+                'tracking_number' => trim((string) $validated['tracking_number']),
+                'tracking_url' => ! empty($validated['tracking_url']) ? trim((string) $validated['tracking_url']) : null,
+                'packages_count' => 1,
+                'total_weight_kg' => round(((float) $lockedOrder->total_weight_grams) / 1000, 3),
+                'dimensions_snapshot' => [
+                    'length_cm' => 25,
+                    'width_cm' => 20,
+                    'height_cm' => 15,
+                ],
+                'status' => ShipmentStatusEnum::InTransit,
+                'shipped_at' => now(),
+                'created_by_user_id' => $adminUser?->id,
+                'notes' => ! empty($validated['notes']) ? trim((string) $validated['notes']) : null,
+            ]);
+
+            if ($markAsShipped && ! in_array($lockedOrder->status, [
+                OrderStatusEnum::Delivered,
+                OrderStatusEnum::Cancelled,
+                OrderStatusEnum::Refunded,
+            ], true)) {
+                $previousStatus = $lockedOrder->status->value;
+                $lockedOrder->update([
+                    'status' => OrderStatusEnum::Shipped,
+                    'paid_at' => $lockedOrder->paid_at ?? now(),
+                ]);
+
+                OrderStatusHistory::create([
+                    'order_id' => $lockedOrder->id,
+                    'previous_status' => $previousStatus,
+                    'new_status' => OrderStatusEnum::Shipped->value,
+                    'comment' => "Pedido enviado vía {$createdShipment->carrier_name} (Guía: {$createdShipment->tracking_number}).",
+                    'is_visible_to_customer' => true,
+                    'changed_by_user_id' => $adminUser?->id,
+                ]);
+            }
+
+            return $createdShipment;
+        });
+
+        $freshOrder = $order->fresh([
+            'user',
+            'items.assignedBatch',
+            'payments',
+            'shipments.trackingEvents',
+            'statusHistories.changedBy',
+            'subscription',
+        ]);
+
+        return response()->json([
+            'message' => 'Guía de envío registrada correctamente.',
+            'shipment' => $this->formatShipment($shipment),
+            'order' => $this->formatOrderDetail($freshOrder),
+        ], 201);
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function formatOrderListItem(Order $order): array
+    {
+        /** @var Payment|null $latestPayment */
+        $latestPayment = $order->payments->sortByDesc('id')->first();
+        /** @var Shipment|null $latestShipment */
+        $latestShipment = $order->shipments->sortByDesc('id')->first();
+
+        return [
+            'id' => $order->id,
+            'order_number' => $order->order_number,
+            'public_tracking_token' => $order->public_tracking_token,
+            'status' => $order->status->value,
+            'status_label' => $order->status->label(),
+            'order_type' => $order->order_type->value,
+            'is_guest_order' => (bool) $order->is_guest_order,
+            'subscription_id' => $order->subscription_id,
+            'has_subscription_items' => $order->items->contains(fn (OrderItem $item): bool => (bool) $item->is_subscription),
+            'customer' => [
+                'name' => $order->is_guest_order ? $order->guest_name : $order->user?->name,
+                'email' => $order->is_guest_order ? $order->guest_email : $order->user?->email,
+                'phone' => $order->is_guest_order ? $order->guest_phone : $order->user?->phone,
+            ],
+            'payment_summary' => $latestPayment ? [
+                'gateway' => $latestPayment->gateway->value,
+                'method_type' => $latestPayment->payment_method_type->value,
+                'status' => $latestPayment->status->value,
+                'paid_at' => $latestPayment->paid_at?->toIso8601String(),
+            ] : null,
+            'latest_shipment' => $latestShipment ? [
+                'carrier_name' => $latestShipment->carrier_name,
+                'tracking_number' => $latestShipment->tracking_number,
+                'status' => $latestShipment->status->value,
+            ] : null,
+            'items_count' => (int) $order->items->sum('quantity'),
+            'grand_total_mxn' => (float) $order->grand_total_mxn,
+            'paid_at' => $order->paid_at?->toIso8601String(),
+            'created_at' => $order->created_at?->toIso8601String(),
+        ];
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function formatOrderDetail(Order $order): array
+    {
+        return [
+            ...$this->formatOrderListItem($order),
+            'financials' => [
+                'subtotal_mxn' => (float) $order->subtotal_mxn,
+                'discount_total_mxn' => (float) $order->discount_total_mxn,
+                'shipping_total_mxn' => (float) $order->shipping_total_mxn,
+                'shipping_tax_mxn' => (float) $order->shipping_tax_mxn,
+                'items_tax_total_mxn' => (float) $order->items_tax_total_mxn,
+                'grand_total_mxn' => (float) $order->grand_total_mxn,
+                'coupon_code' => $order->coupon_code_snapshot,
+            ],
+            'shipping_address' => $order->shipping_address_snapshot,
+            'customer_notes' => $order->customer_notes,
+            'internal_admin_notes' => $order->internal_admin_notes,
+            'requires_cfdi_invoice' => (bool) $order->requires_cfdi_invoice,
+            'cancelled_at' => $order->cancelled_at?->toIso8601String(),
+            'items' => $order->items->map(fn (OrderItem $item): array => [
+                'id' => $item->id,
+                'sku' => $item->sku_snapshot,
+                'product_name' => $item->product_name_snapshot,
+                'variant_label' => $item->variant_label_snapshot,
+                'grind_type' => $item->grind_type_snapshot,
+                'weight_grams' => $item->weight_grams_snapshot ? (float) $item->weight_grams_snapshot : null,
+                'is_subscription' => (bool) $item->is_subscription,
+                'subscription_interval_days' => $item->subscription_interval_days,
+                'quantity' => $item->quantity,
+                'unit_price_mxn' => (float) $item->unit_price_mxn,
+                'tax_rate' => (float) $item->tax_rate,
+                'tax_amount_mxn' => (float) $item->tax_amount_mxn,
+                'line_total_mxn' => (float) $item->line_total_mxn,
+                'assigned_batch' => $item->assignedBatch ? [
+                    'batch_code' => $item->assignedBatch->batch_code,
+                    'roasted_at' => $item->assignedBatch->roasted_at?->toIso8601String(),
+                    'roast_level' => $item->assignedBatch->roast_level?->label(),
+                ] : null,
+            ])->values(),
+            'payments' => $order->payments->map(fn (Payment $p): array => [
+                'id' => $p->id,
+                'uuid' => $p->uuid,
+                'gateway' => $p->gateway->value,
+                'method_type' => $p->payment_method_type->value,
+                'payment_intent_id' => $p->gateway_payment_intent_id,
+                'status' => $p->status->value,
+                'amount_mxn' => (float) $p->amount_mxn,
+                'spei_clabe' => $p->spei_clabe_reference,
+                'spei_bank' => $p->spei_bank_name,
+                'failure_code' => $p->failure_code,
+                'failure_message' => $p->failure_message,
+                'expires_at' => $p->expires_at?->toIso8601String(),
+                'paid_at' => $p->paid_at?->toIso8601String(),
+            ])->values(),
+            'shipments' => $order->shipments
+                ->sortByDesc('id')
+                ->map(fn (Shipment $s): array => $this->formatShipment($s))
+                ->values(),
+            'status_histories' => $order->statusHistories
+                ->sortByDesc('id')
+                ->map(fn (OrderStatusHistory $h): array => [
+                    'id' => $h->id,
+                    'previous_status' => $h->previous_status,
+                    'new_status' => $h->new_status,
+                    'new_status_label' => OrderStatusEnum::tryFrom((string) $h->new_status)?->label() ?? $h->new_status,
+                    'comment' => $h->comment,
+                    'is_visible_to_customer' => (bool) $h->is_visible_to_customer,
+                    'changed_by' => $h->changedBy ? [
+                        'id' => $h->changedBy->id,
+                        'name' => $h->changedBy->name,
+                    ] : null,
+                    'created_at' => $h->created_at?->toIso8601String(),
+                ])
+                ->values(),
+        ];
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function formatShipment(Shipment $shipment): array
+    {
+        return [
+            'id' => $shipment->id,
+            'uuid' => $shipment->uuid,
+            'provider_type' => $shipment->provider_type->value,
+            'provider_label' => $shipment->provider_type->label(),
+            'carrier_name' => $shipment->carrier_name,
+            'tracking_number' => $shipment->tracking_number,
+            'tracking_url' => $shipment->tracking_url,
+            'status' => $shipment->status->value,
+            'status_label' => $shipment->status->label(),
+            'shipped_at' => $shipment->shipped_at?->toIso8601String(),
+            'delivered_at' => $shipment->delivered_at?->toIso8601String(),
+            'notes' => $shipment->notes,
+        ];
+    }
+}
