@@ -50,7 +50,7 @@ class CheckoutService
 
             if ($dto->paymentMethodType !== PaymentMethodTypeEnum::Card) {
                 throw ValidationException::withMessages([
-                    'payment_method_type' => ['Las suscripciones solo pueden pagarse con tarjeta de crédito o débito (no se admite SPEI ni OXXO).'],
+                    'payment_method_type' => ['Las suscripciones solo pueden pagarse con tarjeta de crédito o débito (no se admite transferencia SPEI).'],
                 ]);
             }
         }
@@ -104,6 +104,8 @@ class CheckoutService
                     'grind_type_snapshot' => $line['grind_type'],
                     'weight_grams_snapshot' => $line['weight_grams'],
                     'fulfillment_mode_snapshot' => $line['fulfillment_mode'],
+                    'is_subscription' => (bool) ($line['is_subscription'] ?? false),
+                    'subscription_interval_days' => $line['subscription_interval_days'] ?? null,
                     'quantity' => $line['quantity'],
                     'unit_price_mxn' => $line['unit_price_mxn'],
                     'tax_rate' => $line['tax_rate'],

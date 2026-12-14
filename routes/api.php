@@ -59,6 +59,7 @@ Route::prefix('v1')->group(function () {
         // 4. Checkout y Pedidos Storefront
         Route::prefix('checkout')->group(function () {
             Route::post('/place-order', [CheckoutController::class, 'placeOrder']);
+            Route::post('/confirm-card-payment', [CheckoutController::class, 'confirmCardPayment']);
         });
     });
 

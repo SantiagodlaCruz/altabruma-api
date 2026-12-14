@@ -23,7 +23,13 @@ class PlaceOrderRequest extends FormRequest
 
         return [
             'gateway' => ['required', Rule::enum(PaymentGatewayEnum::class)],
-            'payment_method_type' => ['required', Rule::enum(PaymentMethodTypeEnum::class)],
+            'payment_method_type' => [
+                'required',
+                Rule::in([
+                    PaymentMethodTypeEnum::Card->value,
+                    PaymentMethodTypeEnum::SpeiTransfer->value,
+                ]),
+            ],
             'shipping_address' => ['required', 'array'],
             'shipping_address.recipient_name' => ['required', 'string', 'max:150'],
             'shipping_address.recipient_phone' => ['required', 'string', 'max:30'],
@@ -44,6 +50,13 @@ class PlaceOrderRequest extends FormRequest
             'guest_email' => [$isGuest ? 'required' : 'nullable', 'email', 'max:150'],
             'guest_phone' => [$isGuest ? 'required' : 'nullable', 'string', 'max:30'],
             'saved_payment_method_id' => ['nullable', 'exists:customer_payment_methods,id'],
+        ];
+    }
+
+    public function messages(): array
+    {
+        return [
+            'payment_method_type.in' => 'Por el momento solo aceptamos pago con tarjeta o transferencia SPEI.',
         ];
     }
 

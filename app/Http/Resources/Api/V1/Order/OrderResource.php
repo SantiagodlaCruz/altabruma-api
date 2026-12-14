@@ -18,6 +18,7 @@ class OrderResource extends JsonResource
             'status' => $this->status->value,
             'status_label' => $this->status->label(),
             'order_type' => $this->order_type->value,
+            'subscription_id' => $this->subscription_id,
             'is_guest_order' => $this->is_guest_order,
             'customer' => [
                 'name' => $this->is_guest_order ? $this->guest_name : $this->user?->name,
@@ -41,6 +42,7 @@ class OrderResource extends JsonResource
                 'uuid' => $p->uuid,
                 'gateway' => $p->gateway->value,
                 'method_type' => $p->payment_method_type->value,
+                'payment_intent_id' => $p->gateway_payment_intent_id,
                 'status' => $p->status->value,
                 'amount_mxn' => (float) $p->amount_mxn,
                 'spei_clabe' => $p->spei_clabe_reference,

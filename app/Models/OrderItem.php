@@ -24,6 +24,8 @@ class OrderItem extends Model
         'grind_type_snapshot',
         'weight_grams_snapshot',
         'fulfillment_mode_snapshot',
+        'is_subscription',
+        'subscription_interval_days',
         'quantity',
         'unit_price_mxn',
         'discount_amount_mxn',
@@ -39,6 +41,8 @@ class OrderItem extends Model
     {
         return [
             'fulfillment_mode_snapshot' => FulfillmentModeEnum::class,
+            'is_subscription' => 'boolean',
+            'subscription_interval_days' => 'integer',
             'quantity' => 'integer',
             'weight_grams_snapshot' => 'decimal:2',
             'unit_price_mxn' => 'decimal:2',

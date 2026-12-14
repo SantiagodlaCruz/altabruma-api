@@ -5,9 +5,10 @@ declare(strict_types=1);
 namespace App\Jobs;
 
 use App\Actions\Inventory\CommitOrderStockAction;
+use App\Actions\Inventory\ReleaseReservedStockAction;
+use App\Actions\Orders\ConfirmOrderPaymentAction;
 use App\Enums\OrderStatusEnum;
 use App\Enums\PaymentStatusEnum;
-use App\Events\OrderPaid;
 use App\Models\OrderStatusHistory;
 use App\Models\Payment;
 use App\Models\WebhookEvent;
@@ -26,8 +27,10 @@ class ProcessStripeWebhookJob implements ShouldQueue
         public readonly int $webhookEventId
     ) {}
 
-    public function handle(CommitOrderStockAction $commitOrderStockAction): void
+    public function handle(?CommitOrderStockAction $commitOrderStockAction = null): void
     {
+        $confirmOrderPaymentAction = app(ConfirmOrderPaymentAction::class);
+
         $event = WebhookEvent::find($this->webhookEventId);
         if (! $event || $event->processing_status === 'processed') {
             return;
@@ -40,38 +43,112 @@ class ProcessStripeWebhookJob implements ShouldQueue
         $intentId = $dataObject['id'] ?? null;
 
         if (in_array($eventType, ['payment_intent.succeeded', 'charge.succeeded'], true) && $intentId) {
-            DB::transaction(function () use ($intentId, $event, $dataObject, $commitOrderStockAction) {
+            DB::transaction(function () use ($intentId, $event, $dataObject, $confirmOrderPaymentAction) {
+                $payment = Payment::where('gateway_payment_intent_id', $intentId)->lockForUpdate()->first();
+
+                if ($payment) {
+                    $chargeId = $dataObject['latest_charge'] ?? ($dataObject['charge'] ?? null);
+                    $card = $dataObject['charges']['data'][0]['payment_method_details']['card']
+                        ?? $dataObject['payment_method_details']['card']
+                        ?? null;
+
+                    $cardDetails = null;
+                    if (is_array($card) || ! empty($dataObject['payment_method'])) {
+                        $cardDetails = [
+                            'gateway_payment_method_id' => $dataObject['payment_method'] ?? null,
+                            'card_brand' => isset($card['brand']) ? strtolower((string) $card['brand']) : null,
+                            'card_last_four' => $card['last4'] ?? null,
+                            'exp_month' => isset($card['exp_month']) ? (int) $card['exp_month'] : null,
+                            'exp_year' => isset($card['exp_year']) ? (int) $card['exp_year'] : null,
+                        ];
+                    }
+
+                    $confirmOrderPaymentAction->execute(
+                        payment: $payment,
+                        gatewayChargeId: $chargeId,
+                        cardDetails: $cardDetails,
+                        comment: 'Pago confirmado exitosamente vía Webhook de Stripe México.'
+                    );
+                }
+
+                $event->update([
+                    'processing_status' => 'processed',
+                    'processed_at' => now(),
+                ]);
+            });
+        } elseif ($eventType === 'payment_intent.partially_funded' && $intentId) {
+            DB::transaction(function () use ($intentId, $event, $dataObject) {
                 $payment = Payment::where('gateway_payment_intent_id', $intentId)->lockForUpdate()->first();
 
                 if ($payment && $payment->status !== PaymentStatusEnum::Succeeded) {
                     $order = $payment->order;
+                    $amountReceivedMxn = isset($dataObject['amount_received'])
+                        ? number_format(((float) $dataObject['amount_received']) / 100, 2)
+                        : '0.00';
 
-                    $payment->update([
-                        'status' => PaymentStatusEnum::Succeeded,
-                        'paid_at' => now(),
-                        'gateway_charge_id' => $dataObject['latest_charge'] ?? ($dataObject['charge'] ?? null),
-                    ]);
-
-                    $previousStatus = $order->status->value;
-                    $order->update([
-                        'status' => OrderStatusEnum::PaymentConfirmed,
-                        'paid_at' => now(),
-                    ]);
-
-                    // Deducción definitiva de inventario físico y asignación de lote FEFO
-                    $commitOrderStockAction->execute($order);
-
-                    // Registrar bitácora de estado
                     OrderStatusHistory::create([
                         'order_id' => $order->id,
-                        'previous_status' => $previousStatus,
-                        'new_status' => OrderStatusEnum::PaymentConfirmed->value,
-                        'comment' => 'Pago confirmado exitosamente vía Webhook de Stripe México.',
+                        'previous_status' => $order->status->value,
+                        'new_status' => $order->status->value,
+                        'comment' => "Depósito parcial recibido vía SPEI por \${$amountReceivedMxn} MXN. Esperando el saldo restante para confirmar el pedido.",
                         'is_visible_to_customer' => true,
                     ]);
+                }
 
-                    // Disparar evento de orden pagada
-                    event(new OrderPaid($order, $payment));
+                $event->update([
+                    'processing_status' => 'processed',
+                    'processed_at' => now(),
+                ]);
+            });
+        } elseif ($eventType === 'payment_intent.canceled' && $intentId) {
+            DB::transaction(function () use ($intentId, $event) {
+                $payment = Payment::where('gateway_payment_intent_id', $intentId)->lockForUpdate()->first();
+
+                if ($payment && $payment->status !== PaymentStatusEnum::Succeeded) {
+                    $order = $payment->order()->lockForUpdate()->firstOrFail();
+                    $previousStatus = $order->status->value;
+
+                    $payment->update([
+                        'status' => PaymentStatusEnum::Cancelled,
+                    ]);
+
+                    if ($order->status !== OrderStatusEnum::Cancelled) {
+                        app(ReleaseReservedStockAction::class)->execute(
+                            $order,
+                            'Intento de pago cancelado o expirado vía webhook de Stripe.'
+                        );
+
+                        $order->update([
+                            'status' => OrderStatusEnum::Cancelled,
+                            'cancelled_at' => now(),
+                        ]);
+
+                        OrderStatusHistory::create([
+                            'order_id' => $order->id,
+                            'previous_status' => $previousStatus,
+                            'new_status' => OrderStatusEnum::Cancelled->value,
+                            'comment' => 'Referencia de pago cancelada o expirada; inventario reservado liberado.',
+                            'is_visible_to_customer' => true,
+                        ]);
+                    }
+                }
+
+                $event->update([
+                    'processing_status' => 'processed',
+                    'processed_at' => now(),
+                ]);
+            });
+        } elseif ($eventType === 'payment_intent.payment_failed' && $intentId) {
+            DB::transaction(function () use ($intentId, $event, $dataObject) {
+                $payment = Payment::where('gateway_payment_intent_id', $intentId)->lockForUpdate()->first();
+
+                if ($payment && $payment->status !== PaymentStatusEnum::Succeeded) {
+                    $lastError = $dataObject['last_payment_error'] ?? [];
+                    $payment->update([
+                        'status' => PaymentStatusEnum::Failed,
+                        'failure_code' => $lastError['code'] ?? 'payment_failed',
+                        'failure_message' => $lastError['message'] ?? 'El cargo con tarjeta no fue autorizado.',
+                    ]);
                 }
 
                 $event->update([
@@ -87,4 +164,3 @@ class ProcessStripeWebhookJob implements ShouldQueue
         }
     }
 }
-
