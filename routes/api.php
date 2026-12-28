@@ -3,7 +3,12 @@
 declare(strict_types=1);
 
 use App\Http\Controllers\Api\V1\Admin\AdminCustomerController;
+use App\Http\Controllers\Api\V1\Admin\AdminDirectSaleController;
+use App\Http\Controllers\Api\V1\Admin\AdminExpenseController;
+use App\Http\Controllers\Api\V1\Admin\AdminFinanceDashboardController;
 use App\Http\Controllers\Api\V1\Admin\AdminOrderController;
+use App\Http\Controllers\Api\V1\Admin\AdminSimpleInventoryController;
+use App\Http\Controllers\Api\V1\Admin\AdminTariffController;
 use App\Http\Controllers\Api\V1\Admin\CoffeeBatchController;
 use App\Http\Controllers\Api\V1\Admin\InventoryController;
 use App\Http\Controllers\Api\V1\Auth\AuthController;
@@ -120,6 +125,42 @@ Route::prefix('v1')->group(function () {
             Route::get('/{user}', [AdminCustomerController::class, 'show'])->middleware('permission:access.manage_users');
             Route::patch('/{user}/status', [AdminCustomerController::class, 'updateStatus'])->middleware('permission:access.manage_users');
             Route::patch('/{user}/role', [AdminCustomerController::class, 'updateRole'])->middleware('permission:access.manage_users');
+        });
+
+        // Finanzas, Ventas Directas, Gastos, Cortes de Caja y Tarifas (Exclusivo super_admin y admin)
+        Route::middleware(['role:super_admin|admin'])->prefix('finance')->group(function () {
+            Route::get('/dashboard', [AdminFinanceDashboardController::class, 'dashboard']);
+            Route::put('/opening-balance', [AdminFinanceDashboardController::class, 'updateOpeningBalance']);
+            Route::get('/cash-cuts', [AdminFinanceDashboardController::class, 'cashCuts']);
+            Route::get('/cash-cuts/preview', [AdminFinanceDashboardController::class, 'previewCashCut']);
+            Route::post('/cash-cuts', [AdminFinanceDashboardController::class, 'storeCashCut']);
+            Route::delete('/cash-cuts/{cashCut}', [AdminFinanceDashboardController::class, 'destroyCashCut']);
+            Route::get('/export-csv', [AdminFinanceDashboardController::class, 'exportCsv']);
+
+            Route::get('/direct-sales', [AdminDirectSaleController::class, 'index']);
+            Route::post('/direct-sales', [AdminDirectSaleController::class, 'store']);
+            Route::patch('/direct-sales/{directSale}/status', [AdminDirectSaleController::class, 'updateStatus']);
+            Route::delete('/direct-sales/{directSale}', [AdminDirectSaleController::class, 'destroy']);
+
+            Route::get('/expenses', [AdminExpenseController::class, 'index']);
+            Route::post('/expenses', [AdminExpenseController::class, 'store']);
+            Route::patch('/expenses/{expense}', [AdminExpenseController::class, 'update']);
+            Route::delete('/expenses/{expense}', [AdminExpenseController::class, 'destroy']);
+
+            Route::get('/tariffs', [AdminTariffController::class, 'index']);
+            Route::post('/tariffs/bulk-coffee-cost', [AdminTariffController::class, 'bulkUpdateCoffeeCost']);
+            Route::patch('/tariffs/{tariff}', [AdminTariffController::class, 'update']);
+        });
+
+        // Inventario Simplificado por Presentación (Exclusivo super_admin y admin)
+        Route::middleware(['role:super_admin|admin'])->prefix('inventory-panel')->group(function () {
+            Route::get('/overview', [AdminSimpleInventoryController::class, 'overview']);
+            Route::post('/lots', [AdminSimpleInventoryController::class, 'storeCoffeeLot']);
+            Route::post('/lots/{lot}/pack', [AdminSimpleInventoryController::class, 'packFromLot']);
+            Route::delete('/lots/{lot}', [AdminSimpleInventoryController::class, 'destroyCoffeeLot']);
+            Route::post('/entries', [AdminSimpleInventoryController::class, 'recordEntry']);
+            Route::post('/adjustments', [AdminSimpleInventoryController::class, 'recordAdjustment']);
+            Route::patch('/items/{inventoryItem}/threshold', [AdminSimpleInventoryController::class, 'updateThreshold']);
         });
 
         // Inventario y Tueste
