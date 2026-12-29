@@ -19,11 +19,19 @@ return [
 
     'allowed_methods' => ['*'],
 
-    'allowed_origins' => array_filter([
-        env('FRONTEND_URL', 'http://localhost:3000'),
-        'http://127.0.0.1:3000',
-        'http://localhost:3000',
-    ]),
+    'allowed_origins' => array_values(array_unique(array_filter(array_map(
+        fn (?string $origin) => $origin !== null ? rtrim(trim($origin), '/') : null,
+        array_merge(
+            [
+                env('FRONTEND_URL'),
+                'https://altabrumacafe.com',
+                'https://www.altabrumacafe.com',
+                'http://127.0.0.1:3000',
+                'http://localhost:3000',
+            ],
+            explode(',', (string) env('CORS_ALLOWED_ORIGINS', ''))
+        )
+    )))),
 
     'allowed_origins_patterns' => [],
 
