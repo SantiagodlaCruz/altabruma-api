@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use App\Http\Controllers\Api\V1\Admin\AdminAssetController;
 use App\Http\Controllers\Api\V1\Admin\AdminCustomerController;
 use App\Http\Controllers\Api\V1\Admin\AdminDirectSaleController;
 use App\Http\Controllers\Api\V1\Admin\AdminExpenseController;
@@ -168,6 +169,14 @@ Route::prefix('v1')->group(function () {
             Route::post('/entries', [AdminSimpleInventoryController::class, 'recordEntry']);
             Route::post('/adjustments', [AdminSimpleInventoryController::class, 'recordAdjustment']);
             Route::patch('/items/{inventoryItem}/threshold', [AdminSimpleInventoryController::class, 'updateThreshold']);
+        });
+
+        // Equipo Interno y Activos Operativos (Exclusivo super_admin y admin)
+        Route::middleware(['role:super_admin|admin'])->prefix('assets')->group(function () {
+            Route::get('/', [AdminAssetController::class, 'index']);
+            Route::post('/', [AdminAssetController::class, 'store']);
+            Route::patch('/{asset}', [AdminAssetController::class, 'update']);
+            Route::delete('/{asset}', [AdminAssetController::class, 'destroy']);
         });
 
         // Inventario y Tueste

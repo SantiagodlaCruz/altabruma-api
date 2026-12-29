@@ -594,4 +594,66 @@ class AdminFinanceAndInventoryTest extends TestCase
         $this->assertSame('card', $paidOnly->json('sales.0.payment_method'));
         $this->assertSame('Tarjeta', $paidOnly->json('sales.0.payment_method_label'));
     }
+
+    public function test_admin_can_manage_internal_business_assets_and_optional_expense_sync(): void
+    {
+        // Equipo que ya tenían -> NO crea gasto en finanzas
+        $existingRes = $this->withToken($this->adminToken)->postJson('/api/v1/admin/assets', [
+            'name' => 'Selladora térmica 30cm',
+            'category' => 'empaque_produccion',
+            'brand_model' => 'Torrey PFS-300',
+            'quantity' => 1,
+            'unit_cost_mxn' => 1200.00,
+            'acquired_at' => '2026-10-15',
+            'status' => 'active',
+            'location_or_holder' => 'Taller de empaque',
+            'also_record_expense' => false,
+        ])->assertCreated();
+
+        $existingId = $existingRes->json('asset.id');
+        $this->assertNull($existingRes->json('asset.business_expense_id'));
+        $this->assertDatabaseCount('business_expenses', 0);
+
+        // Compra nueva -> SÍ crea gasto en categoría 'equipo'
+        $newRes = $this->withToken($this->adminToken)->postJson('/api/v1/admin/assets', [
+            'name' => 'Micrófono inalámbrico',
+            'category' => 'contenido_foto_video',
+            'brand_model' => 'DJI Mic Mini',
+            'quantity' => 2,
+            'unit_cost_mxn' => 950.00,
+            'acquired_at' => '2026-12-29',
+            'status' => 'active',
+            'location_or_holder' => 'Estudio / Redes',
+            'also_record_expense' => true,
+            'payment_method' => 'card',
+        ])->assertCreated();
+
+        $this->assertEquals(1900.00, (float) $newRes->json('asset.total_cost_mxn'));
+        $this->assertNotNull($newRes->json('asset.business_expense_id'));
+        $this->assertDatabaseHas('business_expenses', [
+            'category' => 'equipo',
+            'amount_mxn' => 1900.00,
+            'payment_method' => 'card',
+        ]);
+
+        // Listado y resumen KPI
+        $list = $this->withToken($this->adminToken)
+            ->getJson('/api/v1/admin/assets?search=Micrófono')
+            ->assertOk();
+
+        $this->assertCount(1, $list->json('assets'));
+        $this->assertEquals(3, (int) $list->json('summary.active_units_count'));
+        $this->assertEquals(3100.00, (float) $list->json('summary.active_value_mxn'));
+
+        // Actualizar estado a mantenimiento
+        $this->withToken($this->adminToken)->patchJson("/api/v1/admin/assets/{$existingId}", [
+            'status' => 'maintenance',
+            'notes' => 'Cambio de resistencia',
+        ])->assertOk()->assertJsonPath('asset.status', 'maintenance');
+
+        // Baja / eliminación (soft delete)
+        $this->withToken($this->adminToken)->deleteJson("/api/v1/admin/assets/{$existingId}")
+            ->assertOk();
+        $this->assertSoftDeleted('business_assets', ['id' => $existingId]);
+    }
 }
