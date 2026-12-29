@@ -9,6 +9,7 @@ use App\Actions\Auth\MergeGuestCartAction;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Api\V1\Auth\ConvertGuestOrderRequest;
 use App\Http\Requests\Api\V1\Auth\ForgotPasswordRequest;
+use App\Http\Requests\Api\V1\Auth\GoogleAuthRequest;
 use App\Http\Requests\Api\V1\Auth\LoginRequest;
 use App\Http\Requests\Api\V1\Auth\RegisterRequest;
 use App\Http\Requests\Api\V1\Auth\ResetPasswordRequest;
@@ -18,6 +19,7 @@ use App\Mail\PasswordChangedMail;
 use App\Mail\ResetPasswordMail;
 use App\Models\User;
 use App\Services\Auth\EmailVerificationService;
+use App\Services\Auth\GoogleIdTokenVerifier;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
@@ -102,6 +104,81 @@ class AuthController extends Controller
             'user' => new UserResource($user),
             'token' => $token,
         ]);
+    }
+
+    public function googleLogin(
+        GoogleAuthRequest $request,
+        GoogleIdTokenVerifier $verifier,
+        MergeGuestCartAction $mergeCartAction,
+        EmailVerificationService $verificationService
+    ): JsonResponse {
+        $accessToken = $request->validated('access_token');
+        $payload = is_string($accessToken) && $accessToken !== ''
+            ? $verifier->verifyAccessToken($accessToken)
+            : $verifier->verify((string) $request->validated('credential'));
+
+        $email = strtolower(trim($payload['email']));
+        $user = User::where('google_id', $payload['sub'])->first();
+        $isNewUser = false;
+
+        if (! $user) {
+            $user = User::where('email', $email)->first();
+
+            if ($user) {
+                $user->google_id = $payload['sub'];
+                $user->avatar_url = $payload['picture'] ?? $user->avatar_url;
+
+                if ($user->email_verified_at === null) {
+                    $user->email_verified_at = now();
+                }
+
+                $user->save();
+            } else {
+                $user = User::create([
+                    'name' => $payload['name'] ?: explode('@', $email)[0],
+                    'email' => $email,
+                    'google_id' => $payload['sub'],
+                    'avatar_url' => $payload['picture'],
+                    'password' => Hash::make(Str::random(32)),
+                    'is_active' => true,
+                ]);
+                $user->forceFill(['email_verified_at' => now()])->save();
+
+                $user->assignRole('customer');
+                $isNewUser = true;
+
+                try {
+                    $verificationService->sendWelcomeVerifiedEmail($user);
+                } catch (Throwable $e) {
+                    Log::warning('No se pudo enviar correo de bienvenida tras registro con Google', [
+                        'user_id' => $user->id,
+                        'email' => $user->email,
+                        'error' => $e->getMessage(),
+                    ]);
+                }
+            }
+        }
+
+        if (! $user->is_active) {
+            return response()->json([
+                'error' => 'account_inactive',
+                'message' => 'Tu cuenta ha sido desactivada. Comunícate con atención a clientes.',
+            ], 403);
+        }
+
+        $guestToken = $request->header('X-Guest-Cart-Token');
+        $mergeCartAction->execute($user, $guestToken);
+
+        $token = $user->createToken('auth_token')->plainTextToken;
+
+        return response()->json([
+            'message' => $isNewUser
+                ? 'Cuenta creada correctamente con Google.'
+                : 'Sesión iniciada correctamente.',
+            'user' => new UserResource($user),
+            'token' => $token,
+            'is_new_user' => $isNewUser,
+        ], $isNewUser ? 201 : 200);
     }
 
     public function me(Request $request): JsonResponse

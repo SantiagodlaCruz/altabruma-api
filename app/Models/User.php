@@ -25,6 +25,8 @@ class User extends Authenticatable
         'uuid',
         'name',
         'email',
+        'google_id',
+        'avatar_url',
         'phone',
         'password',
         'price_list_id',
