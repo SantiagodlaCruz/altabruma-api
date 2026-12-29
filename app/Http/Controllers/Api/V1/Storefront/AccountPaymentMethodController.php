@@ -7,6 +7,8 @@ namespace App\Http\Controllers\Api\V1\Storefront;
 use App\Enums\PaymentGatewayEnum;
 use App\Http\Controllers\Controller;
 use App\Models\CustomerPaymentMethod;
+use App\Models\User;
+use App\Services\Payments\Gateways\StripeGatewayService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -30,33 +32,53 @@ class AccountPaymentMethodController extends Controller
         ]);
     }
 
-    public function store(Request $request): JsonResponse
+    /**
+     * Crea un SetupIntent de Stripe para que el frontend tokenice una tarjeta nueva con
+     * Stripe Elements, sin cobrar nada todavía.
+     */
+    public function setupIntent(Request $request, StripeGatewayService $stripeGateway): JsonResponse
+    {
+        return response()->json($stripeGateway->createSetupIntent($request->user()));
+    }
+
+    public function store(Request $request, StripeGatewayService $stripeGateway): JsonResponse
     {
         $user = $request->user();
+
+        $gatewayPmId = trim((string) $request->input('gateway_payment_method_id', ''));
+        $isRealStripeToken = $gatewayPmId !== ''
+            && str_starts_with($gatewayPmId, 'pm_')
+            && ! str_starts_with($gatewayPmId, 'pm_sim_');
+
+        if ($isRealStripeToken) {
+            return $this->storeRealStripeCard($request, $user, $gatewayPmId, $stripeGateway);
+        }
+
         $currentYear = (int) now()->year;
         $maxYear = $currentYear + 20;
 
         $validated = $request->validate([
-            'card_brand' => ['required', 'string', 'in:visa,mastercard,amex,carnet,other'],
-            'card_last_four' => ['required', 'string', 'regex:/^\d{4}$/'],
-            'exp_month' => ['required', 'integer', 'between:1,12'],
-            'exp_year' => ['required', 'integer', "min:{$currentYear}", "max:{$maxYear}"],
+            // Sin SetupIntent real (modo sandbox), el frontend ya no pide estos datos al
+            // usuario: se usan valores de tarjeta de prueba por defecto, igual que
+            // CheckoutController::resolveSandboxCardDetails().
+            'card_brand' => ['sometimes', 'string', 'in:visa,mastercard,amex,carnet,other'],
+            'card_last_four' => ['sometimes', 'string', 'regex:/^\d{4}$/'],
+            'exp_month' => ['sometimes', 'integer', 'between:1,12'],
+            'exp_year' => ['sometimes', 'integer', "min:{$currentYear}", "max:{$maxYear}"],
             'gateway' => ['nullable', 'string', 'in:stripe,mercadopago,cheqpay'],
             'gateway_payment_method_id' => ['nullable', 'string', 'max:120'],
             'is_default' => ['sometimes', 'boolean'],
         ], [
-            'card_brand.required' => 'No se pudo identificar la marca de la tarjeta.',
             'card_brand.in' => 'Marca de tarjeta no soportada.',
-            'card_last_four.required' => 'Los últimos 4 dígitos son requeridos.',
             'card_last_four.regex' => 'Los últimos 4 dígitos deben ser numéricos.',
-            'exp_month.required' => 'El mes de expiración es requerido.',
             'exp_month.between' => 'Mes de expiración inválido.',
-            'exp_year.required' => 'El año de expiración es requerido.',
             'exp_year.min' => 'La tarjeta está expirada.',
         ]);
 
-        $expYear = (int) $validated['exp_year'];
-        $expMonth = (int) $validated['exp_month'];
+        $cardBrand = $validated['card_brand'] ?? 'visa';
+        $cardLastFour = $validated['card_last_four'] ?? '4242';
+        $expMonth = (int) ($validated['exp_month'] ?? 12);
+        $expYear = (int) ($validated['exp_year'] ?? ($currentYear + 2));
 
         if ($expYear === $currentYear && $expMonth < (int) now()->month) {
             throw ValidationException::withMessages([
@@ -64,7 +86,7 @@ class AccountPaymentMethodController extends Controller
             ]);
         }
 
-        $method = DB::transaction(function () use ($user, $validated, $expMonth, $expYear): CustomerPaymentMethod {
+        $method = DB::transaction(function () use ($user, $validated, $cardBrand, $cardLastFour, $expMonth, $expYear): CustomerPaymentMethod {
             if (empty($user->stripe_customer_id)) {
                 $user->update([
                     'stripe_customer_id' => 'cus_sim_'.Str::lower(Str::random(14)),
@@ -87,12 +109,50 @@ class AccountPaymentMethodController extends Controller
                 'gateway' => $gatewayValue,
                 'gateway_customer_id' => $user->stripe_customer_id,
                 'gateway_payment_method_id' => $gatewayPmId,
-                'card_brand' => $validated['card_brand'],
-                'card_last_four' => $validated['card_last_four'],
+                'card_brand' => $cardBrand,
+                'card_last_four' => $cardLastFour,
                 'exp_month' => $expMonth,
                 'exp_year' => $expYear,
                 'is_default' => $makeDefault,
             ]);
+        });
+
+        return response()->json([
+            'message' => 'Tarjeta agregada correctamente.',
+            'payment_method' => $this->formatPaymentMethod($method),
+        ], 201);
+    }
+
+    /**
+     * Vincula una tarjeta ya tokenizada por Stripe Elements (SetupIntent) a la cuenta del
+     * usuario, derivando marca/últimos 4/expiración directamente de Stripe en vez de confiar
+     * en lo que mande el cliente.
+     */
+    private function storeRealStripeCard(
+        Request $request,
+        User $user,
+        string $gatewayPmId,
+        StripeGatewayService $stripeGateway
+    ): JsonResponse {
+        $validated = $request->validate([
+            'is_default' => ['sometimes', 'boolean'],
+        ]);
+
+        $method = DB::transaction(function () use ($user, $validated, $gatewayPmId, $stripeGateway): CustomerPaymentMethod {
+            $hasExisting = $user->paymentMethods()->exists();
+            $makeDefault = ! $hasExisting || (bool) ($validated['is_default'] ?? false);
+
+            if ($makeDefault) {
+                $user->paymentMethods()->update(['is_default' => false]);
+            }
+
+            $method = $stripeGateway->attachPaymentMethod($user, $gatewayPmId);
+
+            if (! $makeDefault && $method->is_default) {
+                $method->update(['is_default' => false]);
+            }
+
+            return $method->fresh();
         });
 
         return response()->json([

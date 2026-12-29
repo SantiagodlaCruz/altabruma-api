@@ -157,6 +157,8 @@ class AuthController extends Controller
                     ]);
                 }
             }
+        } elseif (! empty($payload['picture']) && $user->avatar_url !== $payload['picture']) {
+            $user->forceFill(['avatar_url' => $payload['picture']])->save();
         }
 
         if (! $user->is_active) {

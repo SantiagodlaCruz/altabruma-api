@@ -6,10 +6,14 @@ namespace Tests\Feature;
 
 use App\Enums\OrderStatusEnum;
 use App\Enums\OrderTypeEnum;
+use App\Enums\PaymentGatewayEnum;
+use App\Enums\PaymentMethodTypeEnum;
+use App\Enums\PaymentStatusEnum;
 use App\Models\AdminProductTariff;
 use App\Models\BusinessExpense;
 use App\Models\InventoryItem;
 use App\Models\Order;
+use App\Models\Payment;
 use App\Models\ProductVariant;
 use App\Models\User;
 use Database\Seeders\AdminBusinessTariffsSeeder;
@@ -524,5 +528,70 @@ class AdminFinanceAndInventoryTest extends TestCase
         // Utilidad real cobrada (1 bolsa de 500g vendida)
         $this->assertEquals(1, (int) $lotRow['profitability']['sold_bags_count']);
         $this->assertEquals(92.47, (float) $lotRow['profitability']['realized_profit_mxn']);
+    }
+
+    public function test_online_sales_endpoint_lists_and_filters_store_orders(): void
+    {
+        $paidOrder = Order::create([
+            'order_number' => 'ALT-2026-90001',
+            'is_guest_order' => true,
+            'guest_name' => 'Ana Compradora',
+            'guest_email' => 'ana@online.test',
+            'order_type' => OrderTypeEnum::SingleB2C,
+            'status' => OrderStatusEnum::PaymentConfirmed,
+            'subtotal_mxn' => 450.00,
+            'shipping_total_mxn' => 150.00,
+            'shipping_tax_mxn' => 24.00,
+            'items_tax_total_mxn' => 0.00,
+            'discount_total_mxn' => 0.00,
+            'grand_total_mxn' => 624.00,
+            'shipping_address_snapshot' => ['city' => 'Monterrey', 'state_name' => 'Nuevo León'],
+            'paid_at' => now(),
+        ]);
+
+        Payment::create([
+            'order_id' => $paidOrder->id,
+            'gateway' => PaymentGatewayEnum::Stripe,
+            'payment_method_type' => PaymentMethodTypeEnum::Card,
+            'status' => PaymentStatusEnum::Succeeded,
+            'amount_mxn' => 624.00,
+            'paid_at' => now(),
+        ]);
+
+        Order::create([
+            'order_number' => 'ALT-2026-90002',
+            'is_guest_order' => true,
+            'guest_name' => 'Luis Pendiente',
+            'guest_email' => 'luis@online.test',
+            'order_type' => OrderTypeEnum::SingleB2C,
+            'status' => OrderStatusEnum::PendingPayment,
+            'subtotal_mxn' => 250.00,
+            'shipping_total_mxn' => 150.00,
+            'shipping_tax_mxn' => 24.00,
+            'items_tax_total_mxn' => 0.00,
+            'discount_total_mxn' => 0.00,
+            'grand_total_mxn' => 424.00,
+            'shipping_address_snapshot' => ['city' => 'Guadalajara', 'state_name' => 'Jalisco'],
+            'paid_at' => null,
+        ]);
+
+        $all = $this->withToken($this->adminToken)
+            ->getJson('/api/v1/admin/finance/online-sales?period=all')
+            ->assertOk();
+
+        $this->assertEquals(2, (int) $all->json('summary.orders_count'));
+        $this->assertEquals(1, (int) $all->json('summary.paid_count'));
+        $this->assertEquals(624.00, (float) $all->json('summary.paid_total_mxn'));
+        $this->assertEquals(1, (int) $all->json('summary.pending_count'));
+        $this->assertEquals(424.00, (float) $all->json('summary.pending_total_mxn'));
+
+        $paidOnly = $this->withToken($this->adminToken)
+            ->getJson('/api/v1/admin/finance/online-sales?period=all&payment_state=paid&payment_method=card&search=Ana')
+            ->assertOk();
+
+        $this->assertCount(1, $paidOnly->json('sales'));
+        $this->assertSame($paidOrder->order_number, $paidOnly->json('sales.0.order_number'));
+        $this->assertSame('card', $paidOnly->json('sales.0.payment_method'));
+        $this->assertSame('Tarjeta', $paidOnly->json('sales.0.payment_method_label'));
     }
 }

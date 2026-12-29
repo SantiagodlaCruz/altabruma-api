@@ -46,7 +46,7 @@ class StripeGatewayService implements PaymentGatewayContract
                 $params = [
                     'amount' => $amountCents,
                     'currency' => 'mxn',
-                    'payment_method_types' => ['card'],
+                    'automatic_payment_methods' => ['enabled' => true],
                     'metadata' => [
                         'order_id' => (string) $order->id,
                         'order_number' => $order->order_number,
@@ -62,15 +62,30 @@ class StripeGatewayService implements PaymentGatewayContract
                     $params['setup_future_usage'] = 'off_session';
                 }
 
-                if ($savedCard && ! empty($savedCard->gateway_payment_method_id) && ! str_starts_with($savedCard->gateway_payment_method_id, 'pm_sim_')) {
+                $hasRealSavedCard = $savedCard
+                    && ! empty($savedCard->gateway_payment_method_id)
+                    && ! str_starts_with($savedCard->gateway_payment_method_id, 'pm_sim_');
+
+                if ($hasRealSavedCard) {
+                    // Tarjeta ya guardada: cobrar directo off-session, sin volver a pedir Stripe Elements.
+                    // Se desactivan redirects porque en este flujo no se envía return_url.
+                    $params['automatic_payment_methods'] = [
+                        'enabled' => true,
+                        'allow_redirects' => 'never',
+                    ];
                     $params['payment_method'] = $savedCard->gateway_payment_method_id;
+                    $params['off_session'] = true;
+                    $params['confirm'] = true;
                 }
 
-                $pi = $this->client()->paymentIntents->create($params);
+                $pi = $this->client()->paymentIntents->create(
+                    $params,
+                    ['idempotency_key' => "pi_order_{$order->id}_card"]
+                );
 
                 return new PaymentIntentResultDTO(
                     gatewayPaymentIntentId: $pi->id,
-                    status: PaymentStatusEnum::RequiresCustomerAction,
+                    status: $pi->status === 'succeeded' ? PaymentStatusEnum::Succeeded : PaymentStatusEnum::RequiresCustomerAction,
                     clientSecret: $pi->client_secret,
                     rawResponse: [
                         'mode' => 'stripe',
@@ -111,29 +126,32 @@ class StripeGatewayService implements PaymentGatewayContract
                         ? $this->createOrGetCustomer($order->user)
                         : $this->createOrGetGuestCustomer($order);
 
-                    $pi = $this->client()->paymentIntents->create([
-                        'amount' => $amountCents,
-                        'currency' => 'mxn',
-                        'customer' => $customerId,
-                        'confirm' => true,
-                        'payment_method_types' => ['customer_balance'],
-                        'payment_method_data' => [
-                            'type' => 'customer_balance',
-                        ],
-                        'payment_method_options' => [
-                            'customer_balance' => [
-                                'funding_type' => 'bank_transfer',
-                                'bank_transfer' => [
-                                    'type' => 'mx_bank_transfer',
+                    $pi = $this->client()->paymentIntents->create(
+                        [
+                            'amount' => $amountCents,
+                            'currency' => 'mxn',
+                            'customer' => $customerId,
+                            'confirm' => true,
+                            'payment_method_types' => ['customer_balance'],
+                            'payment_method_data' => [
+                                'type' => 'customer_balance',
+                            ],
+                            'payment_method_options' => [
+                                'customer_balance' => [
+                                    'funding_type' => 'bank_transfer',
+                                    'bank_transfer' => [
+                                        'type' => 'mx_bank_transfer',
+                                    ],
                                 ],
                             ],
+                            'metadata' => [
+                                'order_id' => (string) $order->id,
+                                'order_number' => $order->order_number,
+                                'payment_method_type' => 'spei_transfer',
+                            ],
                         ],
-                        'metadata' => [
-                            'order_id' => (string) $order->id,
-                            'order_number' => $order->order_number,
-                            'payment_method_type' => 'spei_transfer',
-                        ],
-                    ]);
+                        ['idempotency_key' => "pi_order_{$order->id}_spei"]
+                    );
 
                     $instructions = $pi->next_action?->display_bank_transfer_instructions;
                     $financialAddresses = $instructions?->financial_addresses ?? [];
@@ -266,11 +284,14 @@ class StripeGatewayService implements PaymentGatewayContract
 
         if ($this->isLiveStripeConfigured()) {
             try {
-                $customer = $this->client()->customers->create([
-                    'email' => $user->email,
-                    'name' => $user->name,
-                    'metadata' => ['user_id' => (string) $user->id],
-                ]);
+                $customer = $this->client()->customers->create(
+                    [
+                        'email' => $user->email,
+                        'name' => $user->name,
+                        'metadata' => ['user_id' => (string) $user->id],
+                    ],
+                    ['idempotency_key' => "cus_user_{$user->id}"]
+                );
                 $user->update(['stripe_customer_id' => $customer->id]);
 
                 return $customer->id;
@@ -304,19 +325,56 @@ class StripeGatewayService implements PaymentGatewayContract
                 }
             }
 
-            $customer = $this->client()->customers->create([
-                'email' => $guestEmail !== '' ? $guestEmail : null,
-                'name' => $order->guest_name ?: 'Cliente Invitado ALTABRUMA',
-                'metadata' => [
-                    'guest_order' => '1',
-                    'order_id' => (string) $order->id,
+            $customer = $this->client()->customers->create(
+                [
+                    'email' => $guestEmail !== '' ? $guestEmail : null,
+                    'name' => $order->guest_name ?: 'Cliente Invitado ALTABRUMA',
+                    'metadata' => [
+                        'guest_order' => '1',
+                        'order_id' => (string) $order->id,
+                    ],
                 ],
-            ]);
+                ['idempotency_key' => "cus_guest_order_{$order->id}"]
+            );
 
             return $customer->id;
         } catch (ApiErrorException $e) {
             throw new PaymentGatewayException('No se pudo inicializar el cliente invitado en Stripe: ' . $e->getMessage(), 0, $e);
         }
+    }
+
+    /**
+     * Crea un SetupIntent para que el frontend tokenice una tarjeta nueva con Stripe Elements,
+     * sin cobrar nada. El `payment_method` resultante se vincula luego vía attachPaymentMethod().
+     *
+     * @return array{client_secret: string, mode: 'stripe'|'sandbox'}
+     */
+    public function createSetupIntent(User $user): array
+    {
+        if ($this->isLiveStripeConfigured()) {
+            try {
+                $customerId = $this->createOrGetCustomer($user);
+
+                $setupIntent = $this->client()->setupIntents->create([
+                    'customer' => $customerId,
+                    'automatic_payment_methods' => ['enabled' => true],
+                    'usage' => 'off_session',
+                    'metadata' => ['user_id' => (string) $user->id],
+                ]);
+
+                return [
+                    'client_secret' => (string) $setupIntent->client_secret,
+                    'mode' => 'stripe',
+                ];
+            } catch (ApiErrorException $e) {
+                throw new PaymentGatewayException('No se pudo iniciar el guardado de la tarjeta en Stripe: ' . $e->getMessage(), 0, $e);
+            }
+        }
+
+        return [
+            'client_secret' => 'seti_' . Str::random(24) . '_secret_' . Str::random(16),
+            'mode' => 'sandbox',
+        ];
     }
 
     public function attachPaymentMethod(User $user, string $gatewayToken): CustomerPaymentMethod
@@ -327,7 +385,11 @@ class StripeGatewayService implements PaymentGatewayContract
             try {
                 $pm = $this->client()->paymentMethods->retrieve($gatewayToken);
                 if (empty($pm->customer)) {
-                    $this->client()->paymentMethods->attach($gatewayToken, ['customer' => $customerId]);
+                    $this->client()->paymentMethods->attach(
+                        $gatewayToken,
+                        ['customer' => $customerId],
+                        ['idempotency_key' => "pm_attach_{$user->id}_{$gatewayToken}"]
+                    );
                 }
 
                 $card = $pm->card;
@@ -370,19 +432,26 @@ class StripeGatewayService implements PaymentGatewayContract
 
         if ($this->isLiveStripeConfigured() && $gatewayPmId !== '' && ! str_starts_with($gatewayPmId, 'pm_sim_') && ! str_starts_with($gatewayPmId, 'pm_fail_')) {
             try {
-                $pi = $this->client()->paymentIntents->create([
-                    'amount' => $amountCents,
-                    'currency' => 'mxn',
-                    'customer' => $paymentMethod->gateway_customer_id,
-                    'payment_method' => $gatewayPmId,
-                    'off_session' => true,
-                    'confirm' => true,
-                    'metadata' => [
-                        'order_id' => (string) $renewalOrder->id,
-                        'order_number' => $renewalOrder->order_number,
-                        'subscription_id' => (string) ($renewalOrder->subscription_id ?? ''),
+                $pi = $this->client()->paymentIntents->create(
+                    [
+                        'amount' => $amountCents,
+                        'currency' => 'mxn',
+                        'customer' => $paymentMethod->gateway_customer_id,
+                        'payment_method' => $gatewayPmId,
+                        'automatic_payment_methods' => [
+                            'enabled' => true,
+                            'allow_redirects' => 'never',
+                        ],
+                        'off_session' => true,
+                        'confirm' => true,
+                        'metadata' => [
+                            'order_id' => (string) $renewalOrder->id,
+                            'order_number' => $renewalOrder->order_number,
+                            'subscription_id' => (string) ($renewalOrder->subscription_id ?? ''),
+                        ],
                     ],
-                ]);
+                    ['idempotency_key' => "pi_sub_renewal_{$renewalOrder->id}"]
+                );
 
                 $status = $pi->status === 'succeeded'
                     ? PaymentStatusEnum::Succeeded
@@ -466,11 +535,13 @@ class StripeGatewayService implements PaymentGatewayContract
             } catch (\Throwable $e) {
                 throw new InvalidWebhookSignatureException('Firma de webhook Stripe inválida: ' . $e->getMessage(), 0, $e);
             }
-        } else {
+        } elseif (app()->environment(['local', 'testing'])) {
             $payload = $request->all();
             if (! $request->isJson() && empty($payload)) {
                 throw new InvalidWebhookSignatureException('Payload de webhook vacío o no es JSON válido.');
             }
+        } else {
+            throw new InvalidWebhookSignatureException('STRIPE_WEBHOOK_SECRET no está configurado en este entorno; no se puede verificar la firma del webhook.');
         }
 
         $eventId = $payload['id'] ?? ('evt_' . Str::random(16));

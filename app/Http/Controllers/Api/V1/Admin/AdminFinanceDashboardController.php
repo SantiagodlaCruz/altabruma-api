@@ -4,10 +4,12 @@ declare(strict_types=1);
 
 namespace App\Http\Controllers\Api\V1\Admin;
 
+use App\Enums\OrderStatusEnum;
 use App\Http\Controllers\Controller;
 use App\Models\BusinessExpense;
 use App\Models\CashRegisterCut;
 use App\Models\DirectSale;
+use App\Models\Order;
 use App\Services\Finance\AdminFinanceService;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
@@ -39,6 +41,143 @@ class AdminFinanceDashboardController extends Controller
                 userId: $userId,
             )
         );
+    }
+
+    public function onlineSales(Request $request): JsonResponse
+    {
+        $period = $this->financeService->resolvePeriod(
+            periodKey: $request->query('period', 'all'),
+            from: $request->query('from'),
+            to: $request->query('to'),
+        );
+
+        $query = Order::query()
+            ->with(['user:id,name,email', 'items', 'payments'])
+            ->orderByDesc('created_at')
+            ->orderByDesc('id');
+
+        if ($period['start']) {
+            $startStr = $period['start']->toDateTimeString();
+            $query->whereRaw('COALESCE(paid_at, created_at) >= ?', [$startStr]);
+        }
+
+        if ($period['end']) {
+            $endStr = $period['end']->toDateTimeString();
+            $query->whereRaw('COALESCE(paid_at, created_at) <= ?', [$endStr]);
+        }
+
+        $search = trim((string) $request->query('search', ''));
+        if ($search !== '') {
+            $like = '%' . $search . '%';
+            $query->where(function ($sub) use ($like) {
+                $sub->where('order_number', 'like', $like)
+                    ->orWhere('guest_name', 'like', $like)
+                    ->orWhere('guest_email', 'like', $like)
+                    ->orWhereHas('user', function ($uq) use ($like) {
+                        $uq->where('name', 'like', $like)
+                            ->orWhere('email', 'like', $like);
+                    });
+            });
+        }
+
+        $paymentState = (string) $request->query('payment_state', 'all');
+        if ($paymentState === 'paid') {
+            $query->whereNotNull('paid_at')
+                ->whereNotIn('status', [OrderStatusEnum::Cancelled->value, OrderStatusEnum::Refunded->value]);
+        } elseif ($paymentState === 'pending') {
+            $query->whereNull('paid_at')
+                ->whereNotIn('status', [OrderStatusEnum::Cancelled->value, OrderStatusEnum::Refunded->value]);
+        } elseif ($paymentState === 'cancelled') {
+            $query->whereIn('status', [OrderStatusEnum::Cancelled->value, OrderStatusEnum::Refunded->value]);
+        }
+
+        $paymentMethod = (string) $request->query('payment_method', 'all');
+        if (in_array($paymentMethod, ['card', 'spei_transfer'], true)) {
+            $query->whereHas('payments', function ($pq) use ($paymentMethod) {
+                $pq->where('payment_method_type', $paymentMethod);
+            });
+        }
+
+        $summaryOrders = (clone $query)->get(['id', 'status', 'paid_at', 'grand_total_mxn']);
+        $paidOrders = $summaryOrders->filter(
+            fn (Order $o) => $o->paid_at !== null
+                && ! in_array($o->status, [OrderStatusEnum::Cancelled, OrderStatusEnum::Refunded], true)
+        );
+        $pendingOrders = $summaryOrders->filter(
+            fn (Order $o) => $o->paid_at === null
+                && ! in_array($o->status, [OrderStatusEnum::Cancelled, OrderStatusEnum::Refunded], true)
+        );
+
+        $paidTotal = round((float) $paidOrders->sum(fn (Order $o) => (float) $o->grand_total_mxn), 2);
+        $pendingTotal = round((float) $pendingOrders->sum(fn (Order $o) => (float) $o->grand_total_mxn), 2);
+        $paidCount = $paidOrders->count();
+
+        $perPage = max(10, min(50, $request->integer('per_page', 20)));
+        $paginator = $query->paginate($perPage);
+
+        $sales = $paginator->getCollection()->map(function (Order $order): array {
+            $latestPayment = $order->payments->sortByDesc('id')->first();
+            $methodType = $latestPayment?->payment_method_type?->value ?? (string) ($latestPayment?->payment_method_type ?? '');
+            $methodLabel = match ($methodType) {
+                'card' => 'Tarjeta',
+                'spei_transfer' => 'Transferencia SPEI',
+                'cash_voucher' => 'Efectivo',
+                'wallet' => 'Billetera digital',
+                default => '—',
+            };
+
+            $isCancelled = in_array($order->status, [OrderStatusEnum::Cancelled, OrderStatusEnum::Refunded], true);
+            $isPaid = $order->paid_at !== null && ! $isCancelled;
+
+            return [
+                'id' => $order->id,
+                'order_number' => $order->order_number,
+                'public_tracking_token' => $order->public_tracking_token,
+                'created_at' => $order->created_at?->toIso8601String(),
+                'paid_at' => $order->paid_at?->toIso8601String(),
+                'status' => $order->status->value,
+                'status_label' => $order->status->label(),
+                'is_guest_order' => (bool) $order->is_guest_order,
+                'customer_name' => $order->user?->name ?: ($order->guest_name ?: 'Cliente'),
+                'customer_email' => $order->user?->email ?: $order->guest_email,
+                'payment_method' => $methodType !== '' ? $methodType : null,
+                'payment_method_label' => $methodLabel,
+                'payment_status' => $isCancelled ? 'cancelled' : ($isPaid ? 'paid' : 'pending'),
+                'is_paid' => $isPaid,
+                'subtotal_mxn' => (float) $order->subtotal_mxn,
+                'shipping_mxn' => (float) $order->shipping_total_mxn,
+                'tax_mxn' => round((float) $order->items_tax_total_mxn + (float) $order->shipping_tax_mxn, 2),
+                'discount_mxn' => (float) $order->discount_total_mxn,
+                'grand_total_mxn' => (float) $order->grand_total_mxn,
+                'has_subscription' => $order->items->contains(fn ($i) => (bool) $i->is_subscription),
+                'units_count' => (int) $order->items->sum('quantity'),
+                'items' => $order->items->map(fn ($item): array => [
+                    'product_name' => (string) $item->product_name_snapshot,
+                    'variant_name' => (string) $item->variant_label_snapshot,
+                    'quantity' => (int) $item->quantity,
+                    'unit_price_mxn' => (float) $item->unit_price_mxn,
+                    'line_total_mxn' => (float) $item->line_total_mxn,
+                ])->values()->all(),
+            ];
+        })->values();
+
+        return response()->json([
+            'sales' => $sales,
+            'meta' => [
+                'current_page' => $paginator->currentPage(),
+                'last_page' => $paginator->lastPage(),
+                'per_page' => $paginator->perPage(),
+                'total' => $paginator->total(),
+            ],
+            'summary' => [
+                'orders_count' => $summaryOrders->count(),
+                'paid_count' => $paidCount,
+                'paid_total_mxn' => $paidTotal,
+                'pending_count' => $pendingOrders->count(),
+                'pending_total_mxn' => $pendingTotal,
+                'avg_ticket_mxn' => $paidCount > 0 ? round($paidTotal / $paidCount, 2) : 0.0,
+            ],
+        ]);
     }
 
     public function updateOpeningBalance(Request $request): JsonResponse

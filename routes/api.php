@@ -94,6 +94,7 @@ Route::prefix('v1')->group(function () {
 
         Route::get('/payment-methods', [AccountPaymentMethodController::class, 'index']);
         Route::post('/payment-methods', [AccountPaymentMethodController::class, 'store']);
+        Route::post('/payment-methods/setup-intent', [AccountPaymentMethodController::class, 'setupIntent']);
         Route::post('/payment-methods/{paymentMethod}/default', [AccountPaymentMethodController::class, 'setDefault']);
         Route::delete('/payment-methods/{paymentMethod}', [AccountPaymentMethodController::class, 'destroy']);
 
@@ -135,6 +136,7 @@ Route::prefix('v1')->group(function () {
         // Finanzas, Ventas Directas, Gastos, Cortes de Caja y Tarifas (Exclusivo super_admin y admin)
         Route::middleware(['role:super_admin|admin'])->prefix('finance')->group(function () {
             Route::get('/dashboard', [AdminFinanceDashboardController::class, 'dashboard']);
+            Route::get('/online-sales', [AdminFinanceDashboardController::class, 'onlineSales']);
             Route::put('/opening-balance', [AdminFinanceDashboardController::class, 'updateOpeningBalance']);
             Route::get('/cash-cuts', [AdminFinanceDashboardController::class, 'cashCuts']);
             Route::get('/cash-cuts/preview', [AdminFinanceDashboardController::class, 'previewCashCut']);
