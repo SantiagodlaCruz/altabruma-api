@@ -19,6 +19,8 @@ class UserResource extends JsonResource
             'email' => $this->email,
             'phone' => $this->phone,
             'is_active' => $this->is_active,
+            'email_verified_at' => $this->email_verified_at?->toISOString(),
+            'is_email_verified' => $this->email_verified_at !== null,
             'wholesale_approved_at' => $this->wholesale_approved_at?->toISOString(),
             'price_list' => $this->priceList ? [
                 'id' => $this->priceList->id,

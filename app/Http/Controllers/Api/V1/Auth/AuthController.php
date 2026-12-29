@@ -8,25 +8,40 @@ use App\Actions\Auth\ConvertGuestOrderToUserAction;
 use App\Actions\Auth\MergeGuestCartAction;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Api\V1\Auth\ConvertGuestOrderRequest;
+use App\Http\Requests\Api\V1\Auth\ForgotPasswordRequest;
 use App\Http\Requests\Api\V1\Auth\LoginRequest;
 use App\Http\Requests\Api\V1\Auth\RegisterRequest;
+use App\Http\Requests\Api\V1\Auth\ResetPasswordRequest;
+use App\Http\Requests\Api\V1\Auth\VerifyEmailRequest;
 use App\Http\Resources\Api\V1\Auth\UserResource;
+use App\Mail\PasswordChangedMail;
+use App\Mail\ResetPasswordMail;
 use App\Models\User;
+use App\Services\Auth\EmailVerificationService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Facades\Password;
+use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
+use Throwable;
 
 class AuthController extends Controller
 {
-    public function register(RegisterRequest $request, MergeGuestCartAction $mergeCartAction): JsonResponse
-    {
+    public function register(
+        RegisterRequest $request,
+        MergeGuestCartAction $mergeCartAction,
+        EmailVerificationService $verificationService
+    ): JsonResponse {
+        $email = strtolower(trim((string) $request->validated('email')));
+
         $user = User::create([
-            'name' => $request->validated('name'),
-            'email' => $request->validated('email'),
+            'name' => trim((string) $request->validated('name')),
+            'email' => $email,
             'phone' => $request->validated('phone'),
-            'password' => Hash::make($request->validated('password')),
+            'password' => Hash::make((string) $request->validated('password')),
             'is_active' => true,
         ]);
 
@@ -36,12 +51,27 @@ class AuthController extends Controller
         $guestToken = $request->header('X-Guest-Cart-Token');
         $mergeCartAction->execute($user, $guestToken);
 
+        $verificationSent = false;
+        try {
+            $verificationService->sendVerificationEmail($user);
+            $verificationSent = true;
+        } catch (Throwable $e) {
+            Log::warning('No se pudo enviar correo de verificación tras registro', [
+                'user_id' => $user->id,
+                'email' => $user->email,
+                'error' => $e->getMessage(),
+            ]);
+        }
+
         $token = $user->createToken('auth_token')->plainTextToken;
 
         return response()->json([
-            'message' => 'Usuario registrado exitosamente.',
+            'message' => $verificationSent
+                ? 'Usuario registrado exitosamente. Revisa tu correo para confirmar tu cuenta.'
+                : 'Usuario registrado exitosamente.',
             'user' => new UserResource($user),
             'token' => $token,
+            'verification_email_sent' => $verificationSent,
         ], 201);
     }
 
@@ -96,12 +126,25 @@ class AuthController extends Controller
         ]);
     }
 
-    public function convertGuestOrder(ConvertGuestOrderRequest $request, ConvertGuestOrderToUserAction $action): JsonResponse
-    {
+    public function convertGuestOrder(
+        ConvertGuestOrderRequest $request,
+        ConvertGuestOrderToUserAction $action,
+        EmailVerificationService $verificationService
+    ): JsonResponse {
         $result = $action->execute(
             publicTrackingToken: $request->validated('public_tracking_token'),
             password: $request->validated('password')
         );
+
+        try {
+            $verificationService->sendWelcomeVerifiedEmail($result['user']);
+        } catch (Throwable $e) {
+            Log::warning('No se pudo enviar correo de bienvenida tras convertir pedido invitado', [
+                'user_id' => $result['user']->id,
+                'email' => $result['user']->email,
+                'error' => $e->getMessage(),
+            ]);
+        }
 
         return response()->json([
             'message' => 'Cuenta creada y pedido vinculado exitosamente.',
@@ -109,6 +152,157 @@ class AuthController extends Controller
             'token' => $result['token'],
             'order_number' => $result['order']->order_number,
         ], 201);
+    }
+
+    public function forgotPassword(ForgotPasswordRequest $request): JsonResponse
+    {
+        $email = strtolower(trim((string) $request->validated('email')));
+        $user = User::where('email', $email)->first();
+
+        if (! $user) {
+            throw ValidationException::withMessages([
+                'email' => ['No encontramos ninguna cuenta registrada con ese correo electrónico.'],
+            ]);
+        }
+
+        if (! $user->is_active) {
+            return response()->json([
+                'error' => 'account_inactive',
+                'message' => 'Tu cuenta ha sido desactivada. Comunícate con atención a clientes.',
+            ], 403);
+        }
+
+        $broker = Password::broker();
+        if ($broker->getRepository()->recentlyCreatedToken($user)) {
+            throw ValidationException::withMessages([
+                'email' => ['Ya enviamos un enlace a este correo hace unos segundos. Revisa tu bandeja o espera un minuto para solicitar otro.'],
+            ]);
+        }
+
+        $token = $broker->createToken($user);
+        $frontendUrl = rtrim((string) config('app.frontend_url', 'http://localhost:3000'), '/');
+        $resetUrl = "{$frontendUrl}/restablecer-contrasena?token=" . urlencode($token) . '&email=' . urlencode($user->email);
+
+        try {
+            Mail::to($user->email)->send(new ResetPasswordMail($user, $resetUrl));
+        } catch (Throwable $e) {
+            Log::error('Error al enviar correo de restablecimiento de contraseña', [
+                'user_id' => $user->id,
+                'email' => $user->email,
+                'error' => $e->getMessage(),
+            ]);
+        }
+
+        return response()->json([
+            'message' => 'Te enviamos un enlace para restablecer tu contraseña. Revisa tu bandeja de entrada.',
+        ]);
+    }
+
+    public function resetPassword(ResetPasswordRequest $request): JsonResponse
+    {
+        $credentials = [
+            'email' => strtolower(trim((string) $request->validated('email'))),
+            'password' => (string) $request->validated('password'),
+            'password_confirmation' => (string) $request->validated('password_confirmation'),
+            'token' => (string) $request->validated('token'),
+        ];
+
+        $resetUser = null;
+
+        $status = Password::broker()->reset(
+            $credentials,
+            function (User $user, string $password) use (&$resetUser): void {
+                $user->forceFill([
+                    'password' => Hash::make($password),
+                    'remember_token' => Str::random(60),
+                ])->save();
+
+                $user->tokens()->delete();
+                $resetUser = $user;
+            }
+        );
+
+        if ($status !== Password::PASSWORD_RESET) {
+            $errorMessage = match ($status) {
+                Password::INVALID_TOKEN => 'El enlace para restablecer la contraseña no es válido o ya expiró. Solicita uno nuevo.',
+                Password::INVALID_USER => 'No encontramos una cuenta activa asociada a ese correo.',
+                default => 'No fue posible restablecer tu contraseña. Intenta nuevamente.',
+            };
+
+            throw ValidationException::withMessages([
+                'token' => [$errorMessage],
+            ]);
+        }
+
+        if ($resetUser instanceof User) {
+            try {
+                Mail::to($resetUser->email)->send(new PasswordChangedMail($resetUser));
+            } catch (Throwable $e) {
+                Log::warning('No se pudo enviar correo de confirmación de cambio de contraseña', [
+                    'user_id' => $resetUser->id,
+                    'email' => $resetUser->email,
+                    'error' => $e->getMessage(),
+                ]);
+            }
+        }
+
+        return response()->json([
+            'message' => 'Tu contraseña ha sido restablecida correctamente. Ya puedes iniciar sesión.',
+        ]);
+    }
+
+    public function verifyEmail(
+        VerifyEmailRequest $request,
+        EmailVerificationService $verificationService
+    ): JsonResponse {
+        $result = $verificationService->verify(
+            userId: (int) $request->validated('id'),
+            hash: (string) $request->validated('hash'),
+            expires: (int) $request->validated('expires'),
+            signature: (string) $request->validated('signature'),
+        );
+
+        return response()->json([
+            'message' => $result['already_verified']
+                ? 'Tu correo electrónico ya estaba confirmado.'
+                : 'Tu correo electrónico ha sido confirmado correctamente.',
+            'already_verified' => $result['already_verified'],
+            'user' => new UserResource($result['user']),
+        ]);
+    }
+
+    public function resendVerificationEmail(
+        Request $request,
+        EmailVerificationService $verificationService
+    ): JsonResponse {
+        /** @var User $user */
+        $user = $request->user();
+
+        if ($user->email_verified_at !== null) {
+            return response()->json([
+                'message' => 'Tu correo electrónico ya está confirmado.',
+                'already_verified' => true,
+            ]);
+        }
+
+        try {
+            $verificationService->sendVerificationEmail($user);
+        } catch (Throwable $e) {
+            Log::error('Error al reenviar correo de confirmación', [
+                'user_id' => $user->id,
+                'email' => $user->email,
+                'error' => $e->getMessage(),
+            ]);
+
+            return response()->json([
+                'message' => 'No pudimos enviar el correo en este momento. Intenta de nuevo en unos minutos.',
+            ], 502);
+        }
+
+        return response()->json([
+            'message' => 'Te reenviamos el correo de confirmación. Revisa tu bandeja de entrada.',
+            'already_verified' => false,
+        ]);
     }
 }
 

@@ -6,15 +6,18 @@ namespace App\Http\Controllers\Api\V1\Storefront;
 
 use App\Http\Controllers\Controller;
 use App\Http\Resources\Api\V1\Auth\UserResource;
+use App\Services\Auth\EmailVerificationService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
+use Throwable;
 
 class AccountProfileController extends Controller
 {
-    public function updateProfile(Request $request): JsonResponse
+    public function updateProfile(Request $request, EmailVerificationService $verificationService): JsonResponse
     {
         $user = $request->user();
 
@@ -30,14 +33,35 @@ class AccountProfileController extends Controller
             'phone.regex' => 'El teléfono debe tener exactamente 10 dígitos numéricos.',
         ]);
 
+        $newEmail = strtolower(trim($validated['email']));
+        $emailChanged = $newEmail !== strtolower((string) $user->email);
+
         $user->update([
             'name' => trim($validated['name']),
-            'email' => strtolower(trim($validated['email'])),
+            'email' => $newEmail,
             'phone' => ! empty($validated['phone']) ? $validated['phone'] : null,
         ]);
 
+        if ($emailChanged) {
+            $user->forceFill([
+                'email_verified_at' => null,
+            ])->save();
+
+            try {
+                $verificationService->sendVerificationEmail($user);
+            } catch (Throwable $e) {
+                Log::warning('No se pudo enviar correo de verificación tras cambio de correo en perfil', [
+                    'user_id' => $user->id,
+                    'email' => $user->email,
+                    'error' => $e->getMessage(),
+                ]);
+            }
+        }
+
         return response()->json([
-            'message' => 'Perfil actualizado correctamente.',
+            'message' => $emailChanged
+                ? 'Perfil actualizado. Enviamos un nuevo enlace de confirmación a tu correo.'
+                : 'Perfil actualizado correctamente.',
             'user' => new UserResource($user->fresh()->load('priceList', 'roles', 'permissions')),
         ]);
     }

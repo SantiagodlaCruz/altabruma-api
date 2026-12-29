@@ -121,7 +121,20 @@ class PermissionAndRoleSeeder extends Seeder
 
         $superAdmin->assignRole($superAdminRole);
 
-        // 5. Usuario Cliente Demo Inicial
+        // 5. Usuario Administrador Operativo Inicial
+        $adminUser = User::firstOrCreate(
+            ['email' => 'operador@altabruma.mx'],
+            [
+                'name' => 'Administrador Altabruma',
+                'password' => Hash::make('AltabrumaAdmin2026!'),
+                'is_active' => true,
+                'email_verified_at' => now(),
+            ]
+        );
+
+        $adminUser->assignRole($adminRole);
+
+        // 6. Usuario Cliente Demo Inicial
         $demoCustomer = User::firstOrCreate(
             ['email' => 'cliente@altabruma.mx'],
             [
