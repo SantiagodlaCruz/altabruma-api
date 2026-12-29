@@ -8,6 +8,7 @@ use App\Http\Controllers\Api\V1\Admin\AdminDirectSaleController;
 use App\Http\Controllers\Api\V1\Admin\AdminExpenseController;
 use App\Http\Controllers\Api\V1\Admin\AdminFinanceDashboardController;
 use App\Http\Controllers\Api\V1\Admin\AdminOrderController;
+use App\Http\Controllers\Api\V1\Admin\AdminShipmentController;
 use App\Http\Controllers\Api\V1\Admin\AdminSimpleInventoryController;
 use App\Http\Controllers\Api\V1\Admin\AdminTariffController;
 use App\Http\Controllers\Api\V1\Admin\CoffeeBatchController;
@@ -128,6 +129,14 @@ Route::prefix('v1')->group(function () {
             Route::patch('/{order}/notes', [AdminOrderController::class, 'updateNotes'])->middleware('permission:orders.update_status');
             Route::post('/{order}/manual-shipment', [AdminOrderController::class, 'registerManualShipment'])->middleware('permission:shipping.register_manual_guide');
             Route::delete('/{order}/payment-receipts/{attachment}', [AdminOrderController::class, 'destroyPaymentReceipt'])->middleware('permission:orders.update_status');
+        });
+
+        // Logística y Centro de Envíos (Exclusivo super_admin y admin)
+        Route::middleware(['role:super_admin|admin'])->prefix('shipments')->group(function () {
+            Route::get('/', [AdminShipmentController::class, 'index']);
+            Route::patch('/{shipment}', [AdminShipmentController::class, 'update']);
+            Route::post('/{shipment}/label', [AdminShipmentController::class, 'uploadLabel']);
+            Route::delete('/{shipment}/label', [AdminShipmentController::class, 'deleteLabel']);
         });
 
         // Gestión de Clientes (Exclusivo super_admin y admin)

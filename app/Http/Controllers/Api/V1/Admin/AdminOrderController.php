@@ -14,6 +14,7 @@ use App\Enums\ShipmentProviderTypeEnum;
 use App\Enums\ShipmentStatusEnum;
 use App\Http\Controllers\Controller;
 use App\Models\Attachment;
+use App\Models\BusinessExpense;
 use App\Models\Order;
 use App\Models\OrderItem;
 use App\Models\OrderStatusHistory;
@@ -103,15 +104,7 @@ class AdminOrderController extends Controller
 
     public function show(Order $order): JsonResponse
     {
-        $order->load([
-            'user',
-            'items.assignedBatch',
-            'payments',
-            'shipments.trackingEvents',
-            'statusHistories.changedBy',
-            'subscription',
-            'attachments' => fn ($q) => $q->where('collection', 'payment_receipt'),
-        ]);
+        $this->loadOrderDetailRelations($order);
 
         return response()->json([
             'order' => $this->formatOrderDetail($order),
@@ -275,6 +268,30 @@ class AdminOrderController extends Controller
 
             $lockedOrder->update($updates);
 
+            $prepStageOrder = [
+                OrderStatusEnum::PaymentConfirmed->value => 1,
+                OrderStatusEnum::InRoastingGrind->value => 2,
+                OrderStatusEnum::ReadyForPickup->value => 3,
+            ];
+
+            // Si se revierte internamente una etapa de preparación (p. ej. "Listo Local" -> "Pago Confirmado"),
+            // ocultar del seguimiento público los eventos posteriores que quedaron revertidos.
+            if (
+                ! $isVisible
+                && isset($prepStageOrder[$previousStatus->value], $prepStageOrder[$newStatus->value])
+                && $prepStageOrder[$newStatus->value] < $prepStageOrder[$previousStatus->value]
+            ) {
+                $stagesToHide = array_keys(array_filter(
+                    $prepStageOrder,
+                    fn (int $rank): bool => $rank > $prepStageOrder[$newStatus->value]
+                ));
+
+                OrderStatusHistory::where('order_id', $lockedOrder->id)
+                    ->whereIn('new_status', $stagesToHide)
+                    ->where('is_visible_to_customer', true)
+                    ->update(['is_visible_to_customer' => false]);
+            }
+
             OrderStatusHistory::create([
                 'order_id' => $lockedOrder->id,
                 'previous_status' => $previousStatus->value,
@@ -285,14 +302,7 @@ class AdminOrderController extends Controller
             ]);
         });
 
-        $fresh = $order->fresh([
-            'user',
-            'items.assignedBatch',
-            'payments',
-            'shipments.trackingEvents',
-            'statusHistories.changedBy',
-            'subscription',
-        ]);
+        $fresh = $this->loadOrderDetailRelations($order->fresh());
 
         return response()->json([
             'message' => 'Estado del pedido actualizado correctamente.',
@@ -333,11 +343,18 @@ class AdminOrderController extends Controller
             'tracking_url' => ['nullable', 'url', 'max:500'],
             'notes' => ['nullable', 'string', 'max:500'],
             'mark_as_shipped' => ['sometimes', 'boolean'],
+            'actual_label_cost_mxn' => ['nullable', 'numeric', 'min:0', 'max:99999'],
+            'packages_count' => ['sometimes', 'integer', 'min:1', 'max:50'],
+            'estimated_delivery_date' => ['nullable', 'date'],
+            'record_expense' => ['sometimes', 'boolean'],
+            'expense_payment_method' => ['sometimes', Rule::in(['cash', 'transfer', 'card'])],
         ], [
             'provider_type.required' => 'Selecciona el tipo de envío.',
             'carrier_name.required' => 'Ingresa el nombre de la paquetería o mensajería.',
             'tracking_number.required' => 'Ingresa el número de guía o referencia de rastreo.',
             'tracking_url.url' => 'El enlace de rastreo debe ser una URL válida (https://...).',
+            'actual_label_cost_mxn.numeric' => 'El costo de la guía debe ser un número válido.',
+            'packages_count.integer' => 'El número de paquetes debe ser un entero.',
         ]);
 
         $markAsShipped = (bool) ($validated['mark_as_shipped'] ?? true);
@@ -345,7 +362,12 @@ class AdminOrderController extends Controller
 
         $shipment = DB::transaction(function () use ($order, $validated, $markAsShipped, $adminUser): Shipment {
             /** @var Order $lockedOrder */
-            $lockedOrder = Order::whereKey($order->id)->lockForUpdate()->firstOrFail();
+            $lockedOrder = Order::with('items')->whereKey($order->id)->lockForUpdate()->firstOrFail();
+
+            $weightGrams = self::resolveOrderWeightGrams($lockedOrder);
+            $actualLabelCost = isset($validated['actual_label_cost_mxn']) && $validated['actual_label_cost_mxn'] !== null && $validated['actual_label_cost_mxn'] !== ''
+                ? round((float) $validated['actual_label_cost_mxn'], 2)
+                : null;
 
             $createdShipment = Shipment::create([
                 'order_id' => $lockedOrder->id,
@@ -357,18 +379,35 @@ class AdminOrderController extends Controller
                     : 'Paquetería Externa',
                 'tracking_number' => trim((string) $validated['tracking_number']),
                 'tracking_url' => ! empty($validated['tracking_url']) ? trim((string) $validated['tracking_url']) : null,
-                'packages_count' => 1,
-                'total_weight_kg' => round(((float) $lockedOrder->total_weight_grams) / 1000, 3),
+                'actual_label_cost_mxn' => $actualLabelCost,
+                'packages_count' => (int) ($validated['packages_count'] ?? 1),
+                'total_weight_kg' => round($weightGrams / 1000, 3),
                 'dimensions_snapshot' => [
                     'length_cm' => 25,
                     'width_cm' => 20,
                     'height_cm' => 15,
                 ],
                 'status' => ShipmentStatusEnum::InTransit,
+                'estimated_delivery_date' => $validated['estimated_delivery_date'] ?? null,
                 'shipped_at' => now(),
                 'created_by_user_id' => $adminUser?->id,
                 'notes' => ! empty($validated['notes']) ? trim((string) $validated['notes']) : null,
             ]);
+
+            if (! empty($validated['record_expense']) && $actualLabelCost !== null && $actualLabelCost > 0) {
+                BusinessExpense::create([
+                    'spent_at' => now()->toDateString(),
+                    'entry_type' => 'expense',
+                    'category' => 'envios',
+                    'responsible_label' => $adminUser?->name ?? 'Administración',
+                    'responsible_user_id' => $adminUser?->id,
+                    'description' => "Guía {$createdShipment->carrier_name} ({$createdShipment->tracking_number}) · {$lockedOrder->order_number}",
+                    'amount_mxn' => $actualLabelCost,
+                    'payment_method' => $validated['expense_payment_method'] ?? 'transfer',
+                    'notes' => $createdShipment->notes,
+                    'created_by_user_id' => $adminUser?->id,
+                ]);
+            }
 
             if ($markAsShipped && ! in_array($lockedOrder->status, [
                 OrderStatusEnum::Delivered,
@@ -394,18 +433,11 @@ class AdminOrderController extends Controller
             return $createdShipment;
         });
 
-        $freshOrder = $order->fresh([
-            'user',
-            'items.assignedBatch',
-            'payments',
-            'shipments.trackingEvents',
-            'statusHistories.changedBy',
-            'subscription',
-        ]);
+        $freshOrder = $this->loadOrderDetailRelations($order->fresh());
 
         return response()->json([
             'message' => 'Guía de envío registrada correctamente.',
-            'shipment' => $this->formatShipment($shipment),
+            'shipment' => self::formatShipment($shipment),
             'order' => $this->formatOrderDetail($freshOrder),
         ], 201);
     }
@@ -460,6 +492,7 @@ class AdminOrderController extends Controller
     {
         return [
             ...$this->formatOrderListItem($order),
+            'total_weight_grams' => self::resolveOrderWeightGrams($order),
             'financials' => [
                 'subtotal_mxn' => (float) $order->subtotal_mxn,
                 'discount_total_mxn' => (float) $order->discount_total_mxn,
@@ -522,7 +555,7 @@ class AdminOrderController extends Controller
             ])->values(),
             'shipments' => $order->shipments
                 ->sortByDesc('id')
-                ->map(fn (Shipment $s): array => $this->formatShipment($s))
+                ->map(fn (Shipment $s): array => self::formatShipment($s))
                 ->values(),
             'status_histories' => $order->statusHistories
                 ->sortByDesc('id')
@@ -543,11 +576,56 @@ class AdminOrderController extends Controller
         ];
     }
 
+    private function loadOrderDetailRelations(Order $order): Order
+    {
+        return $order->load([
+            'user',
+            'items.assignedBatch',
+            'payments',
+            'shipments.trackingEvents',
+            'shipments.attachments' => fn ($q) => $q->where('collection', 'shipment_label'),
+            'statusHistories.changedBy',
+            'subscription',
+            'attachments' => fn ($q) => $q->where('collection', 'payment_receipt'),
+        ]);
+    }
+
+    public static function resolveOrderWeightGrams(Order $order): float
+    {
+        $orderWeight = (float) $order->total_weight_grams;
+        if ($orderWeight > 0) {
+            return $orderWeight;
+        }
+
+        if (! $order->relationLoaded('items')) {
+            return 0.0;
+        }
+
+        return (float) $order->items->sum(
+            fn (OrderItem $item): float => ((float) ($item->weight_grams_snapshot ?? 0)) * (int) $item->quantity
+        );
+    }
+
     /**
      * @return array<string, mixed>
      */
-    private function formatShipment(Shipment $shipment): array
+    public static function formatShipment(Shipment $shipment): array
     {
+        $labelAttachment = null;
+        if ($shipment->relationLoaded('attachments')) {
+            /** @var Attachment|null $found */
+            $found = $shipment->attachments->firstWhere('collection', 'shipment_label');
+            if ($found) {
+                $labelAttachment = [
+                    'id' => $found->id,
+                    'url' => $found->url(),
+                    'original_filename' => $found->original_filename,
+                    'mime_type' => $found->mime_type,
+                    'created_at' => $found->created_at?->toIso8601String(),
+                ];
+            }
+        }
+
         return [
             'id' => $shipment->id,
             'uuid' => $shipment->uuid,
@@ -558,9 +636,14 @@ class AdminOrderController extends Controller
             'tracking_url' => $shipment->tracking_url,
             'status' => $shipment->status->value,
             'status_label' => $shipment->status->label(),
+            'packages_count' => (int) ($shipment->packages_count ?? 1),
+            'total_weight_kg' => (float) $shipment->total_weight_kg,
+            'actual_label_cost_mxn' => $shipment->actual_label_cost_mxn !== null ? (float) $shipment->actual_label_cost_mxn : null,
+            'estimated_delivery_date' => $shipment->estimated_delivery_date?->toDateString(),
             'shipped_at' => $shipment->shipped_at?->toIso8601String(),
             'delivered_at' => $shipment->delivered_at?->toIso8601String(),
             'notes' => $shipment->notes,
+            'label_attachment' => $labelAttachment,
         ];
     }
 }

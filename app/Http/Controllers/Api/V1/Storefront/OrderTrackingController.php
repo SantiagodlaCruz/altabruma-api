@@ -9,6 +9,7 @@ use App\Http\Controllers\Controller;
 use App\Http\Resources\Api\V1\Order\OrderResource;
 use App\Models\Attachment;
 use App\Models\Order;
+use App\Models\Shipment;
 use App\Services\Storage\AttachmentService;
 use App\Support\Uploads\AttachmentRules;
 use Illuminate\Http\JsonResponse;
@@ -30,7 +31,23 @@ class OrderTrackingController extends Controller
 
         return response()->json([
             'order' => new OrderResource($order),
-            'shipments' => $order->shipments,
+            'shipments' => $order->shipments
+                ->sortByDesc('id')
+                ->map(fn (Shipment $s): array => [
+                    'id' => $s->id,
+                    'provider_type' => $s->provider_type->value,
+                    'carrier_name' => $s->carrier_name,
+                    'service_level_name' => $s->service_level_name,
+                    'tracking_number' => $s->tracking_number,
+                    'tracking_url' => $s->tracking_url,
+                    'status' => $s->status->value,
+                    'status_label' => $s->status->label(),
+                    'packages_count' => (int) ($s->packages_count ?? 1),
+                    'estimated_delivery_date' => $s->estimated_delivery_date?->toDateString(),
+                    'shipped_at' => $s->shipped_at?->toIso8601String(),
+                    'delivered_at' => $s->delivered_at?->toIso8601String(),
+                ])
+                ->values(),
             'status_timeline' => $order->statusHistories()->where('is_visible_to_customer', true)->get(),
             'payment_receipts' => $order->attachments
                 ->where('collection', 'payment_receipt')

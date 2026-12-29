@@ -20,8 +20,8 @@ enum OrderStatusEnum: string
         return match ($this) {
             self::PendingPayment => 'Pendiente de Pago',
             self::PaymentConfirmed => 'Pago Confirmado',
-            self::InRoastingGrind => 'En Preparación / Tueste y Molienda',
-            self::ReadyForPickup => 'Listo para Entrega Local',
+            self::InRoastingGrind => 'En Preparación',
+            self::ReadyForPickup => 'Listo para Envío',
             self::Shipped => 'Enviado',
             self::Delivered => 'Entregado',
             self::Cancelled => 'Cancelado',

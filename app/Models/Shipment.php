@@ -6,6 +6,7 @@ namespace App\Models;
 
 use App\Enums\ShipmentProviderTypeEnum;
 use App\Enums\ShipmentStatusEnum;
+use App\Models\Concerns\HasAttachments;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -14,7 +15,11 @@ use Illuminate\Support\Str;
 
 class Shipment extends Model
 {
-    use HasFactory;
+    use HasAttachments, HasFactory;
+
+    protected $hidden = [
+        'attachments',
+    ];
 
     protected $fillable = [
         'uuid',
