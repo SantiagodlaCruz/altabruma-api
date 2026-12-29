@@ -13,11 +13,13 @@ use App\Enums\PaymentStatusEnum;
 use App\Enums\ShipmentProviderTypeEnum;
 use App\Enums\ShipmentStatusEnum;
 use App\Http\Controllers\Controller;
+use App\Models\Attachment;
 use App\Models\Order;
 use App\Models\OrderItem;
 use App\Models\OrderStatusHistory;
 use App\Models\Payment;
 use App\Models\Shipment;
+use App\Services\Storage\AttachmentService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -108,10 +110,25 @@ class AdminOrderController extends Controller
             'shipments.trackingEvents',
             'statusHistories.changedBy',
             'subscription',
+            'attachments' => fn ($q) => $q->where('collection', 'payment_receipt'),
         ]);
 
         return response()->json([
             'order' => $this->formatOrderDetail($order),
+        ]);
+    }
+
+    public function destroyPaymentReceipt(Order $order, Attachment $attachment, AttachmentService $attachments): JsonResponse
+    {
+        abort_if(
+            $attachment->attachable_type !== Order::class || $attachment->attachable_id !== $order->id,
+            404
+        );
+
+        $attachments->delete($attachment);
+
+        return response()->json([
+            'message' => 'Comprobante eliminado.',
         ]);
     }
 
@@ -453,6 +470,17 @@ class AdminOrderController extends Controller
                 'coupon_code' => $order->coupon_code_snapshot,
             ],
             'shipping_address' => $order->shipping_address_snapshot,
+            'payment_receipts' => $order->relationLoaded('attachments')
+                ? $order->attachments
+                    ->where('collection', 'payment_receipt')
+                    ->map(fn (Attachment $a): array => [
+                        'id' => $a->id,
+                        'url' => $a->url(),
+                        'original_filename' => $a->original_filename,
+                        'created_at' => $a->created_at?->toIso8601String(),
+                    ])
+                    ->values()
+                : [],
             'customer_notes' => $order->customer_notes,
             'internal_admin_notes' => $order->internal_admin_notes,
             'requires_cfdi_invoice' => (bool) $order->requires_cfdi_invoice,

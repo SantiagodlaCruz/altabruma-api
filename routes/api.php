@@ -77,6 +77,8 @@ Route::prefix('v1')->group(function () {
     });
 
     Route::get('/orders/track/{publicTrackingToken}', [OrderTrackingController::class, 'show']);
+    Route::post('/orders/track/{publicTrackingToken}/payment-receipt', [OrderTrackingController::class, 'uploadPaymentReceipt'])
+        ->middleware('throttle:10,1');
 
     Route::middleware('auth:sanctum')->prefix('orders')->group(function () {
         Route::get('/', [CustomerOrderController::class, 'index']);
@@ -85,6 +87,8 @@ Route::prefix('v1')->group(function () {
 
     Route::middleware('auth:sanctum')->prefix('account')->group(function () {
         Route::patch('/profile', [AccountProfileController::class, 'updateProfile']);
+        Route::post('/profile/avatar', [AccountProfileController::class, 'uploadAvatar']);
+        Route::delete('/profile/avatar', [AccountProfileController::class, 'deleteAvatar']);
         Route::patch('/password', [AccountProfileController::class, 'updatePassword']);
 
         Route::get('/addresses', [AccountAddressController::class, 'index']);
@@ -123,6 +127,7 @@ Route::prefix('v1')->group(function () {
             Route::patch('/{order}/status', [AdminOrderController::class, 'updateStatus'])->middleware('permission:orders.update_status');
             Route::patch('/{order}/notes', [AdminOrderController::class, 'updateNotes'])->middleware('permission:orders.update_status');
             Route::post('/{order}/manual-shipment', [AdminOrderController::class, 'registerManualShipment'])->middleware('permission:shipping.register_manual_guide');
+            Route::delete('/{order}/payment-receipts/{attachment}', [AdminOrderController::class, 'destroyPaymentReceipt'])->middleware('permission:orders.update_status');
         });
 
         // Gestión de Clientes (Exclusivo super_admin y admin)
@@ -169,6 +174,8 @@ Route::prefix('v1')->group(function () {
             Route::post('/entries', [AdminSimpleInventoryController::class, 'recordEntry']);
             Route::post('/adjustments', [AdminSimpleInventoryController::class, 'recordAdjustment']);
             Route::patch('/items/{inventoryItem}/threshold', [AdminSimpleInventoryController::class, 'updateThreshold']);
+            Route::post('/items/{inventoryItem}/photos', [AdminSimpleInventoryController::class, 'uploadItemPhoto']);
+            Route::delete('/items/{inventoryItem}/photos/{attachment}', [AdminSimpleInventoryController::class, 'destroyItemPhoto']);
         });
 
         // Equipo Interno y Activos Operativos (Exclusivo super_admin y admin)
@@ -177,6 +184,8 @@ Route::prefix('v1')->group(function () {
             Route::post('/', [AdminAssetController::class, 'store']);
             Route::patch('/{asset}', [AdminAssetController::class, 'update']);
             Route::delete('/{asset}', [AdminAssetController::class, 'destroy']);
+            Route::post('/{asset}/photos', [AdminAssetController::class, 'uploadPhoto']);
+            Route::delete('/{asset}/photos/{attachment}', [AdminAssetController::class, 'destroyPhoto']);
         });
 
         // Inventario y Tueste

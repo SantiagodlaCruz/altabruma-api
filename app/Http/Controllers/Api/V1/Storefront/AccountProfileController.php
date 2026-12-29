@@ -7,6 +7,8 @@ namespace App\Http\Controllers\Api\V1\Storefront;
 use App\Http\Controllers\Controller;
 use App\Http\Resources\Api\V1\Auth\UserResource;
 use App\Services\Auth\EmailVerificationService;
+use App\Services\Storage\AttachmentService;
+use App\Support\Uploads\AttachmentRules;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
@@ -62,7 +64,44 @@ class AccountProfileController extends Controller
             'message' => $emailChanged
                 ? 'Perfil actualizado. Enviamos un nuevo enlace de confirmación a tu correo.'
                 : 'Perfil actualizado correctamente.',
-            'user' => new UserResource($user->fresh()->load('priceList', 'roles', 'permissions')),
+            'user' => new UserResource($user->fresh()->load('priceList', 'roles', 'permissions', 'avatarAttachment')),
+        ]);
+    }
+
+    public function uploadAvatar(Request $request, AttachmentService $attachments): JsonResponse
+    {
+        $validated = $request->validate([
+            'photo' => AttachmentRules::photo(),
+        ]);
+
+        $user = $request->user();
+
+        $attachments->store(
+            file: $validated['photo'],
+            attachable: $user,
+            collection: 'avatar',
+            replace: true,
+            visibility: 'public',
+            uploadedByUserId: $user->id,
+        );
+
+        return response()->json([
+            'message' => 'Foto de perfil actualizada correctamente.',
+            'user' => new UserResource($user->fresh()->load('priceList', 'roles', 'permissions', 'avatarAttachment')),
+        ]);
+    }
+
+    public function deleteAvatar(Request $request, AttachmentService $attachments): JsonResponse
+    {
+        $user = $request->user();
+
+        foreach ($user->attachmentsIn('avatar')->get() as $attachment) {
+            $attachments->delete($attachment);
+        }
+
+        return response()->json([
+            'message' => 'Foto de perfil eliminada.',
+            'user' => new UserResource($user->fresh()->load('priceList', 'roles', 'permissions', 'avatarAttachment')),
         ]);
     }
 

@@ -67,6 +67,8 @@ class AuthController extends Controller
 
         $token = $user->createToken('auth_token')->plainTextToken;
 
+        $user->loadMissing(['priceList', 'roles', 'permissions', 'avatarAttachment']);
+
         return response()->json([
             'message' => $verificationSent
                 ? 'Usuario registrado exitosamente. Revisa tu correo para confirmar tu cuenta.'
@@ -98,6 +100,8 @@ class AuthController extends Controller
         $mergeCartAction->execute($user, $guestToken);
 
         $token = $user->createToken('auth_token')->plainTextToken;
+
+        $user->loadMissing(['priceList', 'roles', 'permissions', 'avatarAttachment']);
 
         return response()->json([
             'message' => 'Sesión iniciada correctamente.',
@@ -173,6 +177,8 @@ class AuthController extends Controller
 
         $token = $user->createToken('auth_token')->plainTextToken;
 
+        $user->loadMissing(['priceList', 'roles', 'permissions', 'avatarAttachment']);
+
         return response()->json([
             'message' => $isNewUser
                 ? 'Cuenta creada correctamente con Google.'
@@ -186,6 +192,7 @@ class AuthController extends Controller
     public function me(Request $request): JsonResponse
     {
         $user = $request->user();
+        $user?->loadMissing(['priceList', 'roles', 'permissions', 'avatarAttachment']);
 
         return response()->json([
             'user' => new UserResource($user),
@@ -224,6 +231,8 @@ class AuthController extends Controller
                 'error' => $e->getMessage(),
             ]);
         }
+
+        $result['user']->loadMissing(['priceList', 'roles', 'permissions', 'avatarAttachment']);
 
         return response()->json([
             'message' => 'Cuenta creada y pedido vinculado exitosamente.',

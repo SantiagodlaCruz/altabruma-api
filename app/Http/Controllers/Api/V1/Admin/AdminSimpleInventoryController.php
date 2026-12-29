@@ -7,12 +7,15 @@ namespace App\Http\Controllers\Api\V1\Admin;
 use App\Enums\InventoryMovementTypeEnum;
 use App\Http\Controllers\Controller;
 use App\Models\AdminProductTariff;
+use App\Models\Attachment;
 use App\Models\BusinessExpense;
 use App\Models\DirectSaleItem;
 use App\Models\InventoryCostLot;
 use App\Models\InventoryItem;
 use App\Models\InventoryMovement;
 use App\Models\ProductionCoffeeLot;
+use App\Services\Storage\AttachmentService;
+use App\Support\Uploads\AttachmentRules;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -718,6 +721,51 @@ class AdminSimpleInventoryController extends Controller
         return response()->json([
             'message' => 'Punto de reorden actualizado.',
             'reorder_threshold' => (float) $inventoryItem->reorder_threshold,
+        ]);
+    }
+
+    public function uploadItemPhoto(Request $request, InventoryItem $inventoryItem, AttachmentService $attachments): JsonResponse
+    {
+        if ($inventoryItem->attachmentsIn('inventory_photo')->count() >= AttachmentRules::MAX_INVENTORY_PHOTOS) {
+            return response()->json([
+                'message' => 'Solo puedes subir hasta ' . AttachmentRules::MAX_INVENTORY_PHOTOS . ' fotos por artículo.',
+            ], 422);
+        }
+
+        $validated = $request->validate([
+            'photo' => AttachmentRules::photo(),
+        ]);
+
+        $attachment = $attachments->store(
+            file: $validated['photo'],
+            attachable: $inventoryItem,
+            collection: 'inventory_photo',
+            visibility: 'private',
+            uploadedByUserId: $request->user()?->id,
+        );
+
+        return response()->json([
+            'message' => 'Foto agregada correctamente.',
+            'photo' => [
+                'id' => $attachment->id,
+                'url' => $attachment->url(),
+                'original_filename' => $attachment->original_filename,
+                'created_at' => $attachment->created_at?->toIso8601String(),
+            ],
+        ], 201);
+    }
+
+    public function destroyItemPhoto(InventoryItem $inventoryItem, Attachment $attachment, AttachmentService $attachments): JsonResponse
+    {
+        abort_if(
+            $attachment->attachable_type !== InventoryItem::class || $attachment->attachable_id !== $inventoryItem->id,
+            404
+        );
+
+        $attachments->delete($attachment);
+
+        return response()->json([
+            'message' => 'Foto eliminada.',
         ]);
     }
 }

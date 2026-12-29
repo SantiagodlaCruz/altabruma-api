@@ -5,9 +5,12 @@ declare(strict_types=1);
 namespace App\Http\Controllers\Api\V1\Admin;
 
 use App\Http\Controllers\Controller;
+use App\Models\Attachment;
 use App\Models\BusinessAsset;
 use App\Models\BusinessExpense;
 use App\Models\User;
+use App\Services\Storage\AttachmentService;
+use App\Support\Uploads\AttachmentRules;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -17,7 +20,7 @@ class AdminAssetController extends Controller
     public function index(Request $request): JsonResponse
     {
         $query = BusinessAsset::query()
-            ->with(['responsibleUser:id,name', 'createdBy:id,name'])
+            ->with(['responsibleUser:id,name', 'createdBy:id,name', 'attachments' => fn ($q) => $q->where('collection', 'equipment_photo')])
             ->orderByDesc('id');
 
         if ($search = trim((string) $request->query('search', ''))) {
@@ -129,7 +132,11 @@ class AdminAssetController extends Controller
             ]);
         });
 
-        $asset->load(['responsibleUser:id,name', 'createdBy:id,name']);
+        $asset->load([
+            'responsibleUser:id,name',
+            'createdBy:id,name',
+            'attachments' => fn ($q) => $q->where('collection', 'equipment_photo'),
+        ]);
 
         return response()->json([
             'message' => "Equipo {$asset->asset_code} registrado correctamente.",
@@ -176,7 +183,11 @@ class AdminAssetController extends Controller
         }
 
         $asset->update($payload);
-        $asset->load(['responsibleUser:id,name', 'createdBy:id,name']);
+        $asset->load([
+            'responsibleUser:id,name',
+            'createdBy:id,name',
+            'attachments' => fn ($q) => $q->where('collection', 'equipment_photo'),
+        ]);
 
         return response()->json([
             'message' => "Equipo {$asset->asset_code} actualizado.",
@@ -194,11 +205,66 @@ class AdminAssetController extends Controller
         ]);
     }
 
+    public function uploadPhoto(Request $request, BusinessAsset $asset, AttachmentService $attachments): JsonResponse
+    {
+        if ($asset->attachmentsIn('equipment_photo')->count() >= AttachmentRules::MAX_EQUIPMENT_PHOTOS) {
+            return response()->json([
+                'message' => 'Solo puedes subir hasta ' . AttachmentRules::MAX_EQUIPMENT_PHOTOS . ' fotos por equipo.',
+            ], 422);
+        }
+
+        $validated = $request->validate([
+            'photo' => AttachmentRules::photo(),
+        ]);
+
+        $attachment = $attachments->store(
+            file: $validated['photo'],
+            attachable: $asset,
+            collection: 'equipment_photo',
+            visibility: 'private',
+            uploadedByUserId: $request->user()?->id,
+        );
+
+        return response()->json([
+            'message' => 'Foto agregada correctamente.',
+            'photo' => $this->transformAttachment($attachment),
+        ], 201);
+    }
+
+    public function destroyPhoto(BusinessAsset $asset, Attachment $attachment, AttachmentService $attachments): JsonResponse
+    {
+        abort_if(
+            $attachment->attachable_type !== BusinessAsset::class || $attachment->attachable_id !== $asset->id,
+            404
+        );
+
+        $attachments->delete($attachment);
+
+        return response()->json([
+            'message' => 'Foto eliminada.',
+        ]);
+    }
+
+    private function transformAttachment(Attachment $attachment): array
+    {
+        return [
+            'id' => $attachment->id,
+            'url' => $attachment->url(),
+            'original_filename' => $attachment->original_filename,
+            'mime_type' => $attachment->mime_type,
+            'created_at' => $attachment->created_at?->toIso8601String(),
+        ];
+    }
+
     private function transformAsset(BusinessAsset $asset): array
     {
         return [
             'id' => $asset->id,
             'asset_code' => $asset->asset_code,
+            'photos' => $asset->attachments
+                ->where('collection', 'equipment_photo')
+                ->map(fn (Attachment $a): array => $this->transformAttachment($a))
+                ->values(),
             'name' => $asset->name,
             'category' => $asset->category,
             'category_label' => BusinessAsset::CATEGORIES[$asset->category] ?? $asset->category,
