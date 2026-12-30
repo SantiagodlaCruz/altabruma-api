@@ -55,8 +55,10 @@ class StripeGatewayService implements PaymentGatewayContract
                     ],
                 ];
 
+                $customerId = null;
                 if ($order->user) {
-                    $params['customer'] = $this->createOrGetCustomer($order->user);
+                    $customerId = $this->createOrGetCustomer($order->user);
+                    $params['customer'] = $customerId;
                 }
 
                 if ($hasSubscription) {
@@ -90,6 +92,7 @@ class StripeGatewayService implements PaymentGatewayContract
                     clientSecret: $pi->client_secret,
                     rawResponse: [
                         'mode' => 'stripe',
+                        'customer_id' => $customerId,
                         'amount' => $amountCents,
                         'currency' => 'mxn',
                         'order_id' => $order->id,
@@ -128,13 +131,19 @@ class StripeGatewayService implements PaymentGatewayContract
                         ? $this->createOrGetCustomer($order->user)
                         : $this->createOrGetGuestCustomer($order);
 
+                    $customerEmail = $order->user?->email ?? $order->guest_email ?? '';
+                    $customerName = $order->user?->name ?? $order->guest_name ?? '';
+
                     $pi = $this->client()->paymentIntents->create(
                         [
                             'amount' => $amountCents,
                             'currency' => 'mxn',
                             'customer' => $customerId,
                             'confirm' => true,
-                            'payment_method_types' => ['customer_balance'],
+                            'automatic_payment_methods' => [
+                                'enabled' => true,
+                                'allow_redirects' => 'never',
+                            ],
                             'payment_method_data' => [
                                 'type' => 'customer_balance',
                             ],
@@ -150,6 +159,8 @@ class StripeGatewayService implements PaymentGatewayContract
                                 'order_id' => (string) $order->id,
                                 'order_number' => $order->order_number,
                                 'payment_method_type' => 'spei_transfer',
+                                'customer_email' => (string) $customerEmail,
+                                'customer_name' => (string) $customerName,
                             ],
                         ],
                         ['idempotency_key' => "pi_order_{$order->id}_spei"]
@@ -171,6 +182,10 @@ class StripeGatewayService implements PaymentGatewayContract
                     $hostedUrl = $instructions?->hosted_instructions_url ?? null;
                     $expiresAt = now()->addHours(24)->toIso8601String();
 
+                    if ($pi->status !== 'succeeded' && empty($clabeReference)) {
+                        throw new PaymentGatewayException('Stripe no devolvió una CLABE SPEI. Verifica que "Transferencias bancarias (SPEI / MXN)" esté activado en Stripe Dashboard → Configuración → Métodos de pago.');
+                    }
+
                     return new PaymentIntentResultDTO(
                         gatewayPaymentIntentId: $pi->id,
                         status: $pi->status === 'succeeded' ? PaymentStatusEnum::Succeeded : PaymentStatusEnum::Pending,
@@ -180,6 +195,8 @@ class StripeGatewayService implements PaymentGatewayContract
                         expiresAt: $expiresAt,
                         rawResponse: [
                             'mode' => 'stripe',
+                            'customer_id' => $customerId,
+                            'reference' => $instructions?->reference ?? null,
                             'payment_method_type' => 'customer_balance',
                             'bank_transfer_type' => 'mx_bank_transfer',
                             'clabe' => $clabeReference,
@@ -392,6 +409,7 @@ class StripeGatewayService implements PaymentGatewayContract
                     'metadata' => [
                         'guest_order' => '1',
                         'order_id' => (string) $order->id,
+                        'order_number' => $order->order_number,
                     ],
                 ],
                 ['idempotency_key' => "cus_guest_order_{$order->id}"]

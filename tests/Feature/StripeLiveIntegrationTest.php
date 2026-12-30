@@ -282,6 +282,71 @@ class StripeLiveIntegrationTest extends TestCase
         $this->assertCount(1, $confirmed->payments);
     }
 
+    public function test_spei_checkout_sends_customer_id_and_extracts_clabe_instructions(): void
+    {
+        $fake = $this->fakeStripe([
+            'GET /v1/customers' => ['body' => ['object' => 'list', 'data' => []]],
+            'POST /v1/customers' => ['body' => ['id' => 'cus_live_spei_guest_1', 'object' => 'customer']],
+            'POST /v1/payment_intents' => ['body' => [
+                'id' => 'pi_live_spei_1',
+                'object' => 'payment_intent',
+                'status' => 'requires_action',
+                'next_action' => [
+                    'display_bank_transfer_instructions' => [
+                        'reference' => 'ALT-REF-001',
+                        'hosted_instructions_url' => 'https://payments.stripe.com/bank_transfers/instructions/test_123',
+                        'financial_addresses' => [
+                            [
+                                'type' => 'spei',
+                                'spei' => [
+                                    'clabe' => '646180200000000123',
+                                    'bank_name' => 'STP',
+                                ],
+                            ],
+                        ],
+                    ],
+                ],
+            ]],
+        ]);
+
+        $guestToken = 'guest-live-spei-token';
+        $variant = ProductVariant::where('sku', 'ALT-CHIA-250G-WHL')->firstOrFail();
+
+        $this->withHeader('X-Guest-Cart-Token', $guestToken)
+            ->postJson('/api/v1/cart/items', ['product_variant_id' => $variant->id, 'quantity' => 1])
+            ->assertCreated();
+
+        $payload = array_merge($this->checkoutCardPayload(), [
+            'payment_method_type' => 'spei_transfer',
+            'guest_name' => 'Invitado SPEI',
+            'guest_email' => 'spei-guest@example.com',
+            'guest_phone' => '9611234567',
+        ]);
+
+        $response = $this->withHeader('X-Guest-Cart-Token', $guestToken)
+            ->postJson('/api/v1/checkout/place-order', $payload)
+            ->assertStatus(201);
+
+        $this->assertSame('646180200000000123', $response->json('payment.spei_clabe'));
+        $this->assertSame('STP', $response->json('payment.spei_bank'));
+        $this->assertSame(
+            'https://payments.stripe.com/bank_transfers/instructions/test_123',
+            $response->json('payment.checkout_url')
+        );
+
+        $piRequest = $fake->lastRequestMatching('POST', '/v1/payment_intents');
+        $this->assertNotNull($piRequest);
+        $this->assertArrayNotHasKey('payment_method_types', $piRequest['params']);
+        $this->assertSame('never', $piRequest['params']['automatic_payment_methods']['allow_redirects']);
+        $this->assertSame('cus_live_spei_guest_1', $piRequest['params']['customer']);
+        $this->assertSame('mx_bank_transfer', $piRequest['params']['payment_method_options']['customer_balance']['bank_transfer']['type']);
+        $this->assertSame('spei-guest@example.com', $piRequest['params']['metadata']['customer_email']);
+
+        $payment = Payment::where('gateway_payment_intent_id', 'pi_live_spei_1')->firstOrFail();
+        $this->assertSame('cus_live_spei_guest_1', $payment->raw_gateway_response['customer_id'] ?? null);
+        $this->assertSame('ALT-REF-001', $payment->raw_gateway_response['reference'] ?? null);
+    }
+
     public function test_setup_intent_endpoint_returns_live_client_secret(): void
     {
         $this->fakeStripe([

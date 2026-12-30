@@ -16,7 +16,7 @@ class ConvertGuestOrderToUserAction
     public function execute(string $publicTrackingToken, string $password): array
     {
         return DB::transaction(function () use ($publicTrackingToken, $password) {
-            $order = Order::where('public_tracking_token', $publicTrackingToken)->first();
+            $order = Order::with('payments')->where('public_tracking_token', $publicTrackingToken)->first();
 
             if (! $order) {
                 throw ValidationException::withMessages([
@@ -49,6 +49,17 @@ class ConvertGuestOrderToUserAction
                 $user->update([
                     'password' => Hash::make($password),
                 ]);
+            }
+
+            // Vincular stripe_customer_id previo de invitado si el usuario aún no tiene uno
+            if (empty($user->stripe_customer_id)) {
+                foreach ($order->payments as $payment) {
+                    $stripeCustomerId = $payment->raw_gateway_response['customer_id'] ?? null;
+                    if (is_string($stripeCustomerId) && str_starts_with($stripeCustomerId, 'cus_')) {
+                        $user->update(['stripe_customer_id' => $stripeCustomerId]);
+                        break;
+                    }
+                }
             }
 
             // Vincular el pedido al usuario
