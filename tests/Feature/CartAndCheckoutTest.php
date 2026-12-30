@@ -77,10 +77,10 @@ class CartAndCheckoutTest extends TestCase
             'quantity' => 1,
         ]);
 
-        // Subtotal = $220 + $690 = $910.00
-        // Es menor al umbral de $999.00 -> aplica costo de envío de $150.00 + IVA de envío $24.00 (16%)
-        // IVA productos = $110.40 (solo V60) + $0.00 (café) = $110.40
-        // Gran Total = $910 + $110.40 + $150 + $24 = $1,194.40
+        // Subtotal = $220 + $690 = $910.00 (precios con IVA incluido en México)
+        // Es menor al umbral de $999.00 -> envío final de $150.00 (incluye $20.69 de IVA)
+        // IVA productos incluido = $95.17 (690 - 690 / 1.16) + $0.00 (café) = $95.17
+        // Gran Total = $910 + $150 = $1,060.00 (sin cargos sorpresa encima)
 
         $response = $this->withHeader('X-Guest-Cart-Token', $guestToken)->postJson('/api/v1/checkout/place-order', [
             'gateway' => 'stripe',
@@ -115,19 +115,22 @@ class CartAndCheckoutTest extends TestCase
 
         $this->assertTrue($order->is_guest_order);
         $this->assertEquals(910.00, (float) $order->subtotal_mxn);
-        $this->assertEquals(110.40, (float) $order->items_tax_total_mxn);
+        $this->assertEquals(95.17, (float) $order->items_tax_total_mxn);
         $this->assertEquals(150.00, (float) $order->shipping_total_mxn);
-        $this->assertEquals(24.00, (float) $order->shipping_tax_mxn);
-        $this->assertEquals(1194.40, (float) $order->grand_total_mxn);
+        $this->assertEquals(20.69, (float) $order->shipping_tax_mxn);
+        $this->assertEquals(1060.00, (float) $order->grand_total_mxn);
+        $this->assertTrue($order->isTaxInclusivePricing());
 
         // Verificar tasa de cada línea
         $coffeeItem = $order->items->firstWhere('sku_snapshot', 'ALT-CHIA-250G-WHL');
         $this->assertEquals(0.00, (float) $coffeeItem->tax_rate);
         $this->assertEquals(0.00, (float) $coffeeItem->tax_amount_mxn);
+        $this->assertEquals(220.00, (float) $coffeeItem->line_total_mxn);
 
         $accItem = $order->items->firstWhere('sku_snapshot', 'ACC-V60-02-CER-WHT');
         $this->assertEquals(16.00, (float) $accItem->tax_rate);
-        $this->assertEquals(110.40, (float) $accItem->tax_amount_mxn);
+        $this->assertEquals(95.17, (float) $accItem->tax_amount_mxn);
+        $this->assertEquals(690.00, (float) $accItem->line_total_mxn);
     }
 
     public function test_stripe_webhook_confirms_payment_and_commits_stock_idempotently(): void

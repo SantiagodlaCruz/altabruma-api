@@ -331,7 +331,9 @@ class SubscriptionEngineService
             $totalWeightGrams += ($weight * $quantity);
 
             $taxRate = (float) ($product->tax_rate ?? 0.00);
-            $lineTax = $taxRate > 0 ? round($lineSubtotal * ($taxRate / 100), 2) : 0.00;
+            $lineTax = $taxRate > 0
+                ? round($lineSubtotal - ($lineSubtotal / (1 + ($taxRate / 100))), 2)
+                : 0.00;
             $itemsTaxTotal += $lineTax;
 
             $lines[] = [
@@ -347,16 +349,18 @@ class SubscriptionEngineService
                 'unit_price_mxn' => $unitPrice,
                 'tax_rate' => $taxRate,
                 'tax_amount_mxn' => $lineTax,
-                'line_total_mxn' => round($lineSubtotal + $lineTax, 2),
+                'line_total_mxn' => $lineSubtotal,
             ];
         }
 
         $freeShippingThreshold = (float) OrderSetting::get('free_shipping_threshold_mxn', 999.00);
         $baseShipping = (float) OrderSetting::get('base_shipping_cost_mxn', 150.00);
         $isFreeShipping = $itemsSubtotal >= $freeShippingThreshold;
-        $shippingTotal = $isFreeShipping ? 0.00 : $baseShipping;
-        $shippingTax = $shippingTotal > 0 ? round($shippingTotal * 0.16, 2) : 0.00;
-        $grandTotal = round($itemsSubtotal + $itemsTaxTotal + $shippingTotal + $shippingTax, 2);
+        $shippingTotal = $isFreeShipping ? 0.00 : round($baseShipping, 2);
+        $shippingTax = $shippingTotal > 0
+            ? round($shippingTotal - ($shippingTotal / 1.16), 2)
+            : 0.00;
+        $grandTotal = round($itemsSubtotal + $shippingTotal, 2);
 
         return [
             'lines' => $lines,

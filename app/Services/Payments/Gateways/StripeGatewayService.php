@@ -95,6 +95,7 @@ class StripeGatewayService implements PaymentGatewayContract
                         'order_id' => $order->id,
                         'order_number' => $order->order_number,
                         'setup_future_usage' => $hasSubscription ? 'off_session' : null,
+                        'charge_id' => is_string($pi->latest_charge ?? null) ? $pi->latest_charge : ($pi->latest_charge->id ?? null),
                     ]
                 );
             } catch (ApiErrorException $e) {

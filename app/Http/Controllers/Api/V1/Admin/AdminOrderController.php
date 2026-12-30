@@ -495,11 +495,8 @@ class AdminOrderController extends Controller
      */
     private function formatOrderDetail(Order $order): array
     {
-        $productsRevenue = round(
-            (float) $order->subtotal_mxn - (float) $order->discount_total_mxn + (float) $order->items_tax_total_mxn,
-            2
-        );
-        $shippingCharged = round((float) $order->shipping_total_mxn + (float) $order->shipping_tax_mxn, 2);
+        $productsRevenue = $order->productsRevenueMxn();
+        $shippingCharged = $order->shippingRevenueMxn();
 
         $succeededPayments = $order->payments->where('status', PaymentStatusEnum::Succeeded);
         if ($succeededPayments->isNotEmpty()) {
@@ -544,6 +541,7 @@ class AdminOrderController extends Controller
                 'shipping_tax_mxn' => (float) $order->shipping_tax_mxn,
                 'items_tax_total_mxn' => (float) $order->items_tax_total_mxn,
                 'grand_total_mxn' => (float) $order->grand_total_mxn,
+                'is_tax_inclusive' => $order->isTaxInclusivePricing(),
                 'coupon_code' => $order->coupon_code_snapshot,
             ],
             'net_breakdown' => [

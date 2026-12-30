@@ -32,6 +32,7 @@ class OrderResource extends JsonResource
                 'shipping_tax_mxn' => (float) $this->shipping_tax_mxn,
                 'items_tax_total_mxn' => (float) $this->items_tax_total_mxn,
                 'grand_total_mxn' => (float) $this->grand_total_mxn,
+                'is_tax_inclusive' => $this->isTaxInclusivePricing(),
                 'coupon_code' => $this->coupon_code_snapshot,
             ],
             'shipping_address' => $this->shipping_address_snapshot,

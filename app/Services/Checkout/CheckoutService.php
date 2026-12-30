@@ -6,12 +6,14 @@ namespace App\Services\Checkout;
 
 use App\Actions\Inventory\ReserveOrderStockAction;
 use App\Actions\Orders\CalculateOrderTotalsAction;
+use App\Actions\Orders\ConfirmOrderPaymentAction;
 use App\Actions\Orders\GenerateOrderNumberAction;
 use App\DTOs\Checkout\CheckoutRequestDTO;
 use App\DTOs\Checkout\PaymentIntentResultDTO;
 use App\Enums\OrderStatusEnum;
 use App\Enums\OrderTypeEnum;
 use App\Enums\PaymentMethodTypeEnum;
+use App\Enums\PaymentStatusEnum;
 use App\Events\OrderPlaced;
 use App\Models\Cart;
 use App\Models\CustomerPaymentMethod;
@@ -31,7 +33,8 @@ class CheckoutService
         protected CalculateOrderTotalsAction $calculateOrderTotalsAction,
         protected GenerateOrderNumberAction $generateOrderNumberAction,
         protected ReserveOrderStockAction $reserveOrderStockAction,
-        protected PaymentGatewayManager $paymentGatewayManager
+        protected PaymentGatewayManager $paymentGatewayManager,
+        protected ConfirmOrderPaymentAction $confirmOrderPaymentAction
     ) {}
 
     public function placeOrder(Cart $cart, CheckoutRequestDTO $dto, ?User $user = null): array
@@ -133,13 +136,15 @@ class CheckoutService
 
             $intentResult = $gatewayAdapter->createPaymentIntent($order, $dto->paymentMethodType, $savedCard);
 
-            // 7. Registrar pago pendiente
+            // 7. Registrar pago (si ya se cobró off-session con tarjeta guardada, se crea como Processing
+            // para confirmarlo atómicamente con ConfirmOrderPaymentAction y descontar stock FEFO)
+            $isInstantChargeSucceeded = $intentResult->status === PaymentStatusEnum::Succeeded;
             $payment = Payment::create([
                 'order_id' => $order->id,
                 'gateway' => $dto->gateway,
                 'payment_method_type' => $dto->paymentMethodType,
                 'gateway_payment_intent_id' => $intentResult->gatewayPaymentIntentId,
-                'status' => $intentResult->status,
+                'status' => $isInstantChargeSucceeded ? PaymentStatusEnum::Processing : $intentResult->status,
                 'amount_mxn' => $order->grand_total_mxn,
                 'spei_clabe_reference' => $intentResult->speiClabeReference,
                 'spei_bank_name' => $intentResult->speiBankName,
@@ -175,8 +180,26 @@ class CheckoutService
             $cart->update(['converted_order_id' => $order->id]);
             $cart->items()->delete();
 
-            // 11. Disparar evento
+            // 11. Disparar evento de pedido creado
             event(new OrderPlaced($order));
+
+            // 12. Si el cargo con tarjeta guardada ya fue exitoso al instante, confirmar pedido y descontar stock
+            if ($isInstantChargeSucceeded) {
+                $cardDetails = $savedCard ? [
+                    'gateway_payment_method_id' => $savedCard->gateway_payment_method_id,
+                    'card_brand' => $savedCard->card_brand,
+                    'card_last_four' => $savedCard->card_last_four,
+                    'exp_month' => $savedCard->exp_month,
+                    'exp_year' => $savedCard->exp_year,
+                ] : null;
+
+                $order = $this->confirmOrderPaymentAction->execute(
+                    payment: $payment,
+                    gatewayChargeId: $intentResult->rawResponse['charge_id'] ?? null,
+                    cardDetails: $cardDetails,
+                    comment: 'Pago con tarjeta guardada confirmado automáticamente.'
+                );
+            }
 
             return [
                 'order' => $order->fresh(['items', 'payments']),

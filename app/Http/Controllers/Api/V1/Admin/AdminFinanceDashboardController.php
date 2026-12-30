@@ -125,15 +125,11 @@ class AdminFinanceDashboardController extends Controller
         $paidCount = $paidOrders->count();
 
         $coffeeRevenueTotal = round(
-            (float) $paidOrders->sum(
-                fn (Order $o): float => (float) $o->subtotal_mxn - (float) $o->discount_total_mxn + (float) $o->items_tax_total_mxn
-            ),
+            (float) $paidOrders->sum(fn (Order $o): float => $o->productsRevenueMxn()),
             2
         );
         $shippingRevenueTotal = round(
-            (float) $paidOrders->sum(
-                fn (Order $o): float => (float) $o->shipping_total_mxn + (float) $o->shipping_tax_mxn
-            ),
+            (float) $paidOrders->sum(fn (Order $o): float => $o->shippingRevenueMxn()),
             2
         );
         $gatewayFeesTotal = 0.0;
@@ -169,11 +165,8 @@ class AdminFinanceDashboardController extends Controller
             $isCancelled = in_array($order->status, [OrderStatusEnum::Cancelled, OrderStatusEnum::Refunded], true);
             $isPaid = $order->paid_at !== null && ! $isCancelled;
 
-            $coffeeRevenue = round(
-                (float) $order->subtotal_mxn - (float) $order->discount_total_mxn + (float) $order->items_tax_total_mxn,
-                2
-            );
-            $shippingWithTax = round((float) $order->shipping_total_mxn + (float) $order->shipping_tax_mxn, 2);
+            $coffeeRevenue = $order->productsRevenueMxn();
+            $shippingWithTax = $order->shippingRevenueMxn();
             $gatewayFee = round(
                 (float) $order->payments
                     ->where('status', PaymentStatusEnum::Succeeded)

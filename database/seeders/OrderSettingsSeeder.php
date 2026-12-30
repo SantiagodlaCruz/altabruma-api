@@ -15,7 +15,7 @@ class OrderSettingsSeeder extends Seeder
             [
                 'setting_key' => 'base_shipping_cost_mxn',
                 'setting_value' => ['value' => 150.00],
-                'description' => 'Costo base de envío estándar nacional sin IVA en MXN.',
+                'description' => 'Costo estándar de envío nacional con IVA incluido en MXN.',
             ],
             [
                 'setting_key' => 'free_shipping_threshold_mxn',

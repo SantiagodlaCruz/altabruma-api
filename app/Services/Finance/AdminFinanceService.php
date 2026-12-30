@@ -216,14 +216,21 @@ class AdminFinanceService
 
         $onlineRevenue = round((float) $onlineOrders->sum(fn (Order $o) => (float) $o->grand_total_mxn), 2);
         $onlineProductsRevenue = round(
-            (float) $onlineOrders->sum(
-                fn (Order $o): float => (float) $o->subtotal_mxn - (float) $o->discount_total_mxn + (float) $o->items_tax_total_mxn
-            ),
+            (float) $onlineOrders->sum(fn (Order $o): float => $o->productsRevenueMxn()),
             2
         );
-        $onlineShippingBase = round((float) $onlineOrders->sum(fn (Order $o): float => (float) $o->shipping_total_mxn), 2);
-        $onlineShippingTax = round((float) $onlineOrders->sum(fn (Order $o): float => (float) $o->shipping_tax_mxn), 2);
-        $onlineShippingRevenue = round($onlineShippingBase + $onlineShippingTax, 2);
+        $onlineShippingBase = round(
+            (float) $onlineOrders->sum(fn (Order $o): float => $o->shippingNetBaseMxn()),
+            2
+        );
+        $onlineShippingTax = round(
+            (float) $onlineOrders->sum(fn (Order $o): float => (float) $o->shipping_tax_mxn),
+            2
+        );
+        $onlineShippingRevenue = round(
+            (float) $onlineOrders->sum(fn (Order $o): float => $o->shippingRevenueMxn()),
+            2
+        );
 
         $onlineGatewayFeeBase = 0.0;
         $onlineGatewayFeeVat = 0.0;

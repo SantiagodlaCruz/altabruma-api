@@ -4,11 +4,21 @@ declare(strict_types=1);
 
 namespace Tests\Feature;
 
+use App\Actions\Orders\ConfirmOrderPaymentAction;
+use App\Enums\OrderStatusEnum;
+use App\Enums\OrderTypeEnum;
+use App\Enums\PaymentGatewayEnum;
+use App\Enums\PaymentMethodTypeEnum;
+use App\Enums\PaymentStatusEnum;
 use App\Exceptions\InvalidWebhookSignatureException;
+use App\Jobs\ProcessStripeWebhookJob;
 use App\Models\Address;
 use App\Models\CustomerPaymentMethod;
+use App\Models\Order;
+use App\Models\Payment;
 use App\Models\ProductVariant;
 use App\Models\User;
+use App\Models\WebhookEvent;
 use App\Services\Payments\Gateways\StripeGatewayService;
 use Database\Seeders\DatabaseSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -158,7 +168,11 @@ class StripeLiveIntegrationTest extends TestCase
             'is_default' => true,
         ]);
 
-        $variant = ProductVariant::where('sku', 'ALT-CHIA-250G-WHL')->firstOrFail();
+        $variant = ProductVariant::with('recipes.inventoryItem')
+            ->where('sku', 'ALT-CHIA-250G-WHL')
+            ->firstOrFail();
+        $recipe = $variant->recipes->first();
+        $initialStockOnHand = $recipe ? (float) $recipe->inventoryItem->stock_on_hand : null;
 
         $this->withToken($token)
             ->postJson('/api/v1/cart/items', ['product_variant_id' => $variant->id, 'quantity' => 1])
@@ -174,6 +188,50 @@ class StripeLiveIntegrationTest extends TestCase
 
         $orderId = (int) $response->json('order.id');
         $this->assertSame('succeeded', $response->json('payment.status'));
+        $this->assertSame(OrderStatusEnum::PaymentConfirmed->value, $response->json('order.status'));
+
+        $order = Order::with('payments')->findOrFail($orderId);
+        $this->assertSame(OrderStatusEnum::PaymentConfirmed, $order->status);
+        $this->assertNotNull($order->paid_at);
+        $this->assertCount(1, $order->payments);
+        $this->assertSame(PaymentStatusEnum::Succeeded, $order->payments->first()->status);
+        $this->assertNotNull($order->payments->first()->paid_at);
+
+        if ($recipe) {
+            $freshItem = $recipe->inventoryItem->fresh();
+            $this->assertEquals(
+                $initialStockOnHand - (float) $recipe->quantity_required,
+                (float) $freshItem->stock_on_hand
+            );
+            $this->assertEquals(0.0, (float) $freshItem->stock_reserved);
+        }
+
+        // Webhook posterior debe ser idempotente (sin duplicar pagos ni descontar doble stock)
+        $webhookEvent = WebhookEvent::create([
+            'gateway' => PaymentGatewayEnum::Stripe,
+            'external_event_id' => 'evt_saved_card_idem_1',
+            'event_type' => 'payment_intent.succeeded',
+            'payload' => [
+                'id' => 'evt_saved_card_idem_1',
+                'type' => 'payment_intent.succeeded',
+                'data' => [
+                    'object' => [
+                        'id' => 'pi_live_saved_1',
+                        'status' => 'succeeded',
+                    ],
+                ],
+            ],
+            'processing_status' => 'pending',
+        ]);
+        (new ProcessStripeWebhookJob($webhookEvent->id))->handle();
+
+        $this->assertCount(1, $order->fresh()->payments);
+        if ($recipe) {
+            $this->assertEquals(
+                $initialStockOnHand - (float) $recipe->quantity_required,
+                (float) $recipe->inventoryItem->fresh()->stock_on_hand
+            );
+        }
 
         $piRequest = $fake->lastRequestMatching('POST', '/v1/payment_intents');
         $this->assertNotNull($piRequest);
@@ -181,6 +239,47 @@ class StripeLiveIntegrationTest extends TestCase
         $this->assertSame('true', (string) $piRequest['params']['off_session']);
         $this->assertSame('true', (string) $piRequest['params']['confirm']);
         $this->assertSame("pi_order_{$orderId}_card", $fake->headerValue($piRequest, 'Idempotency-Key'));
+    }
+
+    public function test_confirm_action_repairs_pending_order_whose_payment_is_already_succeeded(): void
+    {
+        $order = Order::create([
+            'order_number' => 'ALT-2026-REPAIR1',
+            'is_guest_order' => true,
+            'guest_name' => 'Cliente Desfase',
+            'guest_email' => 'desfase@example.com',
+            'order_type' => OrderTypeEnum::SingleB2C,
+            'status' => OrderStatusEnum::PendingPayment,
+            'subtotal_mxn' => 570.00,
+            'discount_total_mxn' => 0.00,
+            'shipping_total_mxn' => 150.00,
+            'shipping_tax_mxn' => 20.69,
+            'items_tax_total_mxn' => 0.00,
+            'grand_total_mxn' => 720.00,
+            'total_weight_grams' => 2000,
+            'shipping_address_snapshot' => ['city' => 'Monterrey', 'state_name' => 'Nuevo León'],
+            'paid_at' => null,
+        ]);
+
+        $payment = Payment::create([
+            'order_id' => $order->id,
+            'gateway' => PaymentGatewayEnum::Stripe,
+            'payment_method_type' => PaymentMethodTypeEnum::Card,
+            'gateway_payment_intent_id' => 'pi_repair_1',
+            'status' => PaymentStatusEnum::Succeeded,
+            'amount_mxn' => 720.00,
+            'paid_at' => null,
+        ]);
+
+        $confirmed = app(ConfirmOrderPaymentAction::class)->execute(
+            payment: $payment,
+            comment: 'Regularización automática de pago exitoso.'
+        );
+
+        $this->assertSame(OrderStatusEnum::PaymentConfirmed, $confirmed->status);
+        $this->assertNotNull($confirmed->paid_at);
+        $this->assertNotNull($payment->fresh()->paid_at);
+        $this->assertCount(1, $confirmed->payments);
     }
 
     public function test_setup_intent_endpoint_returns_live_client_secret(): void

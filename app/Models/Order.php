@@ -117,5 +117,43 @@ class Order extends Model
     {
         return $this->hasOne(InvoiceRequest::class);
     }
+
+    public function isTaxInclusivePricing(): bool
+    {
+        $totalTax = (float) $this->items_tax_total_mxn + (float) $this->shipping_tax_mxn;
+        if ($totalTax <= 0.0001) {
+            return true;
+        }
+
+        $inclusiveExpected = round(
+            ((float) $this->subtotal_mxn - (float) $this->discount_total_mxn) + (float) $this->shipping_total_mxn,
+            2
+        );
+
+        return abs((float) $this->grand_total_mxn - $inclusiveExpected) <= 0.05;
+    }
+
+    public function productsRevenueMxn(): float
+    {
+        $netItems = (float) $this->subtotal_mxn - (float) $this->discount_total_mxn;
+
+        return $this->isTaxInclusivePricing()
+            ? round($netItems, 2)
+            : round($netItems + (float) $this->items_tax_total_mxn, 2);
+    }
+
+    public function shippingRevenueMxn(): float
+    {
+        return $this->isTaxInclusivePricing()
+            ? round((float) $this->shipping_total_mxn, 2)
+            : round((float) $this->shipping_total_mxn + (float) $this->shipping_tax_mxn, 2);
+    }
+
+    public function shippingNetBaseMxn(): float
+    {
+        return $this->isTaxInclusivePricing()
+            ? round(max(0.0, (float) $this->shipping_total_mxn - (float) $this->shipping_tax_mxn), 2)
+            : round((float) $this->shipping_total_mxn, 2);
+    }
 }
 

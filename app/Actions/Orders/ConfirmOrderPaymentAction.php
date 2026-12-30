@@ -41,10 +41,12 @@ class ConfirmOrderPaymentAction
             $order = $lockedPayment->order()->lockForUpdate()->firstOrFail();
 
             $fees = $this->resolveFees($lockedPayment, $feeBreakdown, $isManualOutsideGateway);
+            $isOrderAlreadyConfirmed = $order->paid_at !== null && $order->status !== OrderStatusEnum::PendingPayment;
 
-            if ($lockedPayment->status === PaymentStatusEnum::Succeeded) {
-                if ($feeBreakdown !== null || $lockedPayment->net_received_mxn === null) {
+            if ($lockedPayment->status === PaymentStatusEnum::Succeeded && $isOrderAlreadyConfirmed) {
+                if ($feeBreakdown !== null || $lockedPayment->net_received_mxn === null || $lockedPayment->paid_at === null) {
                     $lockedPayment->update([
+                        'paid_at' => $lockedPayment->paid_at ?? $order->paid_at ?? now(),
                         'gateway_charge_id' => $gatewayChargeId ?? $lockedPayment->gateway_charge_id,
                         'gateway_fee_mxn' => $fees['gateway_fee_mxn'],
                         'gateway_fee_vat_mxn' => $fees['gateway_fee_vat_mxn'],
@@ -59,36 +61,40 @@ class ConfirmOrderPaymentAction
                 return $order->fresh(['items', 'payments', 'subscription']);
             }
 
+            $confirmedAt = $lockedPayment->paid_at ?? now();
+
             $lockedPayment->update([
                 'status' => PaymentStatusEnum::Succeeded,
-                'paid_at' => now(),
+                'paid_at' => $confirmedAt,
                 'gateway_charge_id' => $gatewayChargeId ?? $lockedPayment->gateway_charge_id,
                 'gateway_fee_mxn' => $fees['gateway_fee_mxn'],
                 'gateway_fee_vat_mxn' => $fees['gateway_fee_vat_mxn'],
                 'net_received_mxn' => $fees['net_received_mxn'],
             ]);
 
-            $previousStatus = $order->status->value;
-            $order->update([
-                'status' => OrderStatusEnum::PaymentConfirmed,
-                'paid_at' => now(),
-            ]);
+            if (! $isOrderAlreadyConfirmed) {
+                $previousStatus = $order->status->value;
+                $order->update([
+                    'status' => OrderStatusEnum::PaymentConfirmed,
+                    'paid_at' => $order->paid_at ?? $confirmedAt,
+                ]);
 
-            // Deducción definitiva de inventario físico y asignación de lote FEFO
-            $this->commitOrderStockAction->execute($order);
+                // Deducción definitiva de inventario físico y asignación de lote FEFO
+                $this->commitOrderStockAction->execute($order);
 
-            OrderStatusHistory::create([
-                'order_id' => $order->id,
-                'previous_status' => $previousStatus,
-                'new_status' => OrderStatusEnum::PaymentConfirmed->value,
-                'comment' => $comment,
-                'is_visible_to_customer' => true,
-            ]);
+                OrderStatusHistory::create([
+                    'order_id' => $order->id,
+                    'previous_status' => $previousStatus,
+                    'new_status' => OrderStatusEnum::PaymentConfirmed->value,
+                    'comment' => $comment,
+                    'is_visible_to_customer' => true,
+                ]);
 
-            // Activar suscripción si la orden contiene artículos de suscripción
-            $this->activateSubscriptionFromOrderAction->execute($order, $lockedPayment, $cardDetails);
+                // Activar suscripción si la orden contiene artículos de suscripción
+                $this->activateSubscriptionFromOrderAction->execute($order, $lockedPayment, $cardDetails);
 
-            event(new OrderPaid($order->fresh(), $lockedPayment));
+                event(new OrderPaid($order->fresh(), $lockedPayment));
+            }
 
             return $order->fresh(['items', 'payments', 'subscription']);
         });

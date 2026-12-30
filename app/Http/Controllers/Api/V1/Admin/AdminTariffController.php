@@ -45,7 +45,7 @@ class AdminTariffController extends Controller
             ['setting_key' => 'base_shipping_cost_mxn'],
             [
                 'setting_value' => ['value' => round((float) $validated['base_shipping_cost_mxn'], 2)],
-                'description' => 'Costo base de envío estándar nacional sin IVA en MXN.',
+                'description' => 'Costo estándar de envío nacional con IVA incluido en MXN.',
                 'updated_by_user_id' => $userId,
             ]
         );

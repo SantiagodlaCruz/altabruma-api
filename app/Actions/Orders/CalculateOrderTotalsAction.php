@@ -55,9 +55,11 @@ class CalculateOrderTotalsAction
             $weight = (float) ($variant->weight_grams ?? 0.0);
             $totalWeightGrams += ($weight * $quantity);
 
-            // Regla fiscal: Café 0% IVA, Accesorios 16% IVA
+            // Regla fiscal México: precios mostrados ya incluyen IVA (Café 0%, Accesorios 16% incl.)
             $taxRate = (float) ($product->tax_rate ?? 0.00);
-            $lineTax = $taxRate > 0 ? round($lineSubtotal * ($taxRate / 100), 2) : 0.00;
+            $lineTax = $taxRate > 0
+                ? round($lineSubtotal - ($lineSubtotal / (1 + ($taxRate / 100))), 2)
+                : 0.00;
             $itemsTaxTotal += $lineTax;
 
             $lines[] = [
@@ -74,7 +76,7 @@ class CalculateOrderTotalsAction
                 'unit_price_mxn' => $unitPrice,
                 'tax_rate' => $taxRate,
                 'tax_amount_mxn' => $lineTax,
-                'line_total_mxn' => round($lineSubtotal + $lineTax, 2),
+                'line_total_mxn' => $lineSubtotal,
                 'is_subscription' => $item->is_subscription,
                 'subscription_interval_days' => $item->subscription_interval_days,
             ];
@@ -112,19 +114,26 @@ class CalculateOrderTotalsAction
 
         $discountTotal = min($itemsSubtotal, round($couponDiscount + $speiAppliedDiscount, 2));
 
-        // 3. Costo y regla de envío gratis
+        if ($itemsTaxTotal > 0 && $discountTotal > 0 && $itemsSubtotal > 0) {
+            $discountRatio = max(0.0, ($itemsSubtotal - $discountTotal) / $itemsSubtotal);
+            $itemsTaxTotal = round($itemsTaxTotal * $discountRatio, 2);
+        }
+
+        // 3. Costo y regla de envío gratis (precios en México con IVA incluido)
         $defaultBaseShipping = (float) OrderSetting::get('base_shipping_cost_mxn', 150.00);
         $freeShippingThreshold = (float) OrderSetting::get('free_shipping_threshold_mxn', 999.00);
         $isFreeShipping = $freeShippingFromCoupon || ($itemsSubtotal >= $freeShippingThreshold);
 
         $baseShipping = $quotedShippingCost !== null ? $quotedShippingCost : $defaultBaseShipping;
-        $shippingTotal = $isFreeShipping ? 0.00 : $baseShipping;
-        
-        // El envío causa 16% de IVA en México si tiene costo
-        $shippingTax = $shippingTotal > 0 ? round($shippingTotal * 0.16, 2) : 0.00;
+        $shippingTotal = $isFreeShipping ? 0.00 : round((float) $baseShipping, 2);
 
-        // 4. Gran Total
-        $grandTotal = max(0.00, round(($itemsSubtotal - $discountTotal) + $itemsTaxTotal + $shippingTotal + $shippingTax, 2));
+        // Desglose informativo del 16% de IVA ya incluido en el envío
+        $shippingTax = $shippingTotal > 0
+            ? round($shippingTotal - ($shippingTotal / 1.16), 2)
+            : 0.00;
+
+        // 4. Gran Total (IVA ya incluido en precios y envío)
+        $grandTotal = max(0.00, round(($itemsSubtotal - $discountTotal) + $shippingTotal, 2));
 
         return [
             'lines' => $lines,

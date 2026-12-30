@@ -77,10 +77,10 @@ class StripeFeesAndShippingFinanceTest extends TestCase
             'guest_email' => 'card@fees.test',
             'order_type' => OrderTypeEnum::SingleB2C,
             'status' => OrderStatusEnum::PendingPayment,
-            'subtotal_mxn' => 435.00,
+            'subtotal_mxn' => 459.00,
             'discount_total_mxn' => 0.00,
             'shipping_total_mxn' => 150.00,
-            'shipping_tax_mxn' => 24.00,
+            'shipping_tax_mxn' => 20.69,
             'items_tax_total_mxn' => 0.00,
             'grand_total_mxn' => 609.00,
             'total_weight_grams' => 1000,
@@ -133,11 +133,13 @@ class StripeFeesAndShippingFinanceTest extends TestCase
             ->assertOk();
 
         $this->assertEquals(609.00, (float) $dash->json('kpis.online_revenue_mxn'));
-        $this->assertEquals(435.00, (float) $dash->json('kpis.online_products_revenue_mxn'));
-        $this->assertEquals(174.00, (float) $dash->json('kpis.online_shipping_revenue_mxn'));
+        $this->assertEquals(459.00, (float) $dash->json('kpis.online_products_revenue_mxn'));
+        $this->assertEquals(150.00, (float) $dash->json('kpis.online_shipping_revenue_mxn'));
+        $this->assertEquals(129.31, (float) $dash->json('kpis.online_shipping_base_mxn'));
+        $this->assertEquals(20.69, (float) $dash->json('kpis.online_shipping_tax_mxn'));
         $this->assertEquals(28.91, (float) $dash->json('kpis.online_gateway_fees_mxn'));
         $this->assertEquals(128.00, (float) $dash->json('kpis.effective_shipping_cost_mxn'));
-        $this->assertEquals(46.00, (float) $dash->json('kpis.shipping_net_balance_mxn')); // 174 - 128
+        $this->assertEquals(22.00, (float) $dash->json('kpis.shipping_net_balance_mxn')); // 150 - 128
         $this->assertEquals(580.09, (float) $dash->json('kpis.net_profit_mxn')); // 609 - 28.91
         $this->assertEquals(580.09, (float) $dash->json('cash_box.bank_balance_mxn'));
 
@@ -150,8 +152,8 @@ class StripeFeesAndShippingFinanceTest extends TestCase
         $online = $this->withToken($this->adminToken)
             ->getJson('/api/v1/admin/finance/online-sales?period=all')
             ->assertOk();
-        $this->assertEquals(435.00, (float) $online->json('summary.coffee_revenue_mxn'));
-        $this->assertEquals(174.00, (float) $online->json('summary.shipping_revenue_mxn'));
+        $this->assertEquals(459.00, (float) $online->json('summary.coffee_revenue_mxn'));
+        $this->assertEquals(150.00, (float) $online->json('summary.shipping_revenue_mxn'));
         $this->assertEquals(28.91, (float) $online->json('summary.gateway_fees_mxn'));
         $this->assertEquals(128.00, (float) $online->json('summary.shipping_labels_cost_mxn'));
         $this->assertEquals(452.09, (float) $online->json('summary.net_after_fees_and_shipping_mxn'));
@@ -200,6 +202,9 @@ class StripeFeesAndShippingFinanceTest extends TestCase
             ->assertStatus(201);
 
         $this->assertEquals(0.0, (float) $cardOrder->json('order.financials.discount_total_mxn'));
+        $this->assertEquals(150.00, (float) $cardOrder->json('order.financials.shipping_total_mxn'));
+        $this->assertEquals(20.69, (float) $cardOrder->json('order.financials.shipping_tax_mxn'));
+        $this->assertEquals(395.00, (float) $cardOrder->json('order.financials.grand_total_mxn'));
     }
 
     /**
