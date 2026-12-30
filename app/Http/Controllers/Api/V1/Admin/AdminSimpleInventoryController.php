@@ -154,7 +154,7 @@ class AdminSimpleInventoryController extends Controller
                 'created_at' => $m->created_at?->toIso8601String(),
             ])->values();
 
-        $productionLots = ProductionCoffeeLot::with(['createdBy:id,name', 'packedLots.tariff'])
+        $productionLots = ProductionCoffeeLot::with(['createdBy:id,name', 'packedLots.tariff', 'expense:id,payment_method,amount_mxn'])
             ->orderByRaw('CASE WHEN remaining_weight_kg > 0 THEN 0 ELSE 1 END ASC')
             ->orderByDesc('received_at')
             ->orderByDesc('id')
@@ -269,12 +269,152 @@ class AdminSimpleInventoryController extends Controller
             return $lot;
         });
 
-        $lot->load(['createdBy:id,name', 'packedLots.tariff']);
+        $lot->load(['createdBy:id,name', 'packedLots.tariff', 'expense:id,payment_method,amount_mxn']);
 
         return response()->json([
             'message' => "Lote {$lot->lot_code} registrado ({$lot->cost_per_kg_mxn}/kg final).",
             'lot' => $this->transformProductionLot($lot),
         ], 201);
+    }
+
+    public function updateCoffeeLot(Request $request, ProductionCoffeeLot $lot): JsonResponse
+    {
+        $validated = $request->validate([
+            'category_label' => ['required', 'in:Premium,Premium en Grano,Tradicional'],
+            'received_at' => ['required', 'date'],
+            'lot_code' => ['required', 'regex:/^\d{8}$/'],
+            'green_weight_kg' => ['nullable', 'numeric', 'gt:0'],
+            'roasted_weight_kg' => ['required', 'numeric', 'gt:0'],
+            'green_total_cost_mxn' => ['required', 'numeric', 'min:0'],
+            'extra_cost_mxn' => ['nullable', 'numeric', 'min:0'],
+            'also_record_expense' => ['nullable', 'boolean'],
+            'payment_method' => ['nullable', 'in:cash,transfer,card'],
+            'update_tariff_cost' => ['nullable', 'boolean'],
+            'notes' => ['nullable', 'string', 'max:255'],
+        ], [
+            'lot_code.regex' => 'El lote debe tener exactamente 8 dígitos en formato ddmmaaaa (ej. 28122026).',
+        ]);
+
+        if ($lot->packedLots()->exists() || abs((float) $lot->roasted_weight_kg - (float) $lot->remaining_weight_kg) >= 0.001) {
+            return response()->json([
+                'message' => 'No se puede editar este lote porque ya tiene bolsas empacadas ligadas a él.',
+            ], 422);
+        }
+
+        $greenKg = isset($validated['green_weight_kg']) ? (float) $validated['green_weight_kg'] : null;
+        $roastedKg = (float) $validated['roasted_weight_kg'];
+        $greenCost = (float) $validated['green_total_cost_mxn'];
+        $extraCost = (float) ($validated['extra_cost_mxn'] ?? 0.0);
+        $totalCost = round($greenCost + $extraCost, 2);
+        $costPerKg = round($totalCost / $roastedKg, 2);
+
+        $shrinkage = null;
+        if ($greenKg !== null && $greenKg > 0) {
+            $shrinkage = round((($greenKg - $roastedKg) / $greenKg) * 100, 2);
+        }
+
+        $updatedLot = DB::transaction(function () use ($lot, $validated, $greenKg, $roastedKg, $greenCost, $extraCost, $totalCost, $costPerKg, $shrinkage, $request): ?ProductionCoffeeLot {
+            $lockedLot = ProductionCoffeeLot::lockForUpdate()->findOrFail($lot->id);
+
+            if ($lockedLot->packedLots()->exists() || abs((float) $lockedLot->roasted_weight_kg - (float) $lockedLot->remaining_weight_kg) >= 0.001) {
+                return null;
+            }
+
+            $existingExpense = $lockedLot->business_expense_id
+                ? BusinessExpense::find($lockedLot->business_expense_id)
+                : null;
+
+            $shouldRecordExpense = array_key_exists('also_record_expense', $validated)
+                ? (bool) $validated['also_record_expense']
+                : ($existingExpense !== null);
+
+            $expenseId = null;
+            if ($shouldRecordExpense && $totalCost > 0) {
+                $description = "Compra Lote {$validated['lot_code']} · {$validated['category_label']} ({$roastedKg} kg finales)";
+                if ($existingExpense) {
+                    $existingExpense->update([
+                        'spent_at' => $validated['received_at'],
+                        'description' => $description,
+                        'amount_mxn' => $totalCost,
+                        'payment_method' => $validated['payment_method'] ?? $existingExpense->payment_method,
+                        'notes' => $validated['notes'] ?? null,
+                    ]);
+                    $expenseId = $existingExpense->id;
+                } else {
+                    $created = BusinessExpense::create([
+                        'spent_at' => $validated['received_at'],
+                        'entry_type' => 'expense',
+                        'category' => 'cafe',
+                        'responsible_user_id' => $request->user()?->id,
+                        'responsible_label' => $request->user()?->name ?? 'Admin',
+                        'description' => $description,
+                        'amount_mxn' => $totalCost,
+                        'payment_method' => $validated['payment_method'] ?? 'transfer',
+                        'notes' => $validated['notes'] ?? null,
+                        'created_by_user_id' => $request->user()?->id,
+                    ]);
+                    $expenseId = $created->id;
+                }
+            } elseif ($existingExpense) {
+                $existingExpense->delete();
+            }
+
+            $lockedLot->update([
+                'lot_code' => $validated['lot_code'],
+                'category_label' => $validated['category_label'],
+                'received_at' => $validated['received_at'],
+                'green_weight_kg' => $greenKg,
+                'roasted_weight_kg' => $roastedKg,
+                'remaining_weight_kg' => $roastedKg,
+                'shrinkage_percent' => $shrinkage,
+                'green_total_cost_mxn' => round($greenCost, 2),
+                'extra_cost_mxn' => round($extraCost, 2),
+                'total_cost_mxn' => $totalCost,
+                'cost_per_kg_mxn' => $costPerKg,
+                'business_expense_id' => $expenseId,
+                'notes' => $validated['notes'] ?? null,
+            ]);
+
+            if (! empty($validated['update_tariff_cost'])) {
+                $tariffs = AdminProductTariff::with('inventoryItem')
+                    ->where('category_label', $validated['category_label'])
+                    ->where('is_sample', false)
+                    ->get();
+
+                foreach ($tariffs as $tariff) {
+                    $coffeeCost = round($costPerKg * ($tariff->weight_grams / 1000), 2);
+                    $unitCost = round(
+                        $coffeeCost
+                        + (float) $tariff->bag_cost_mxn
+                        + (float) $tariff->label_cost_mxn
+                        + (float) $tariff->commission_cost_mxn,
+                        2
+                    );
+                    $tariff->update([
+                        'coffee_cost_mxn' => $coffeeCost,
+                        'unit_cost_mxn' => $unitCost,
+                    ]);
+                    if ($tariff->inventoryItem) {
+                        $tariff->inventoryItem->update(['average_unit_cost_mxn' => $unitCost]);
+                    }
+                }
+            }
+
+            return $lockedLot;
+        });
+
+        if ($updatedLot === null) {
+            return response()->json([
+                'message' => 'No se puede editar este lote porque ya tiene bolsas empacadas ligadas a él.',
+            ], 422);
+        }
+
+        $updatedLot->load(['createdBy:id,name', 'packedLots.tariff', 'expense:id,payment_method,amount_mxn']);
+
+        return response()->json([
+            'message' => "Lote {$updatedLot->lot_code} actualizado ({$updatedLot->cost_per_kg_mxn}/kg final).",
+            'lot' => $this->transformProductionLot($updatedLot),
+        ]);
     }
 
     public function packFromLot(Request $request, ProductionCoffeeLot $lot): JsonResponse
@@ -460,6 +600,7 @@ class AdminSimpleInventoryController extends Controller
         }
 
         $realizedProfit = round($realizedRevenue - $realizedCost, 2);
+        $canEdit = $packedLots->isEmpty() && abs($roastedKg - $remainingKg) < 0.001;
 
         return [
             'id' => $lot->id,
@@ -470,6 +611,9 @@ class AdminSimpleInventoryController extends Controller
             'roasted_weight_kg' => $roastedKg,
             'remaining_weight_kg' => $remainingKg,
             'packed_weight_kg' => max(0.0, round($roastedKg - $remainingKg, 3)),
+            'can_edit' => $canEdit,
+            'business_expense_id' => $lot->business_expense_id,
+            'expense_payment_method' => $lot->relationLoaded('expense') ? $lot->expense?->payment_method : null,
             'shrinkage_percent' => $lot->shrinkage_percent !== null ? (float) $lot->shrinkage_percent : null,
             'green_total_cost_mxn' => (float) $lot->green_total_cost_mxn,
             'extra_cost_mxn' => (float) $lot->extra_cost_mxn,

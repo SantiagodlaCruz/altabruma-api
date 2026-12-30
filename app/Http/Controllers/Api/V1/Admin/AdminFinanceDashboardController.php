@@ -5,11 +5,13 @@ declare(strict_types=1);
 namespace App\Http\Controllers\Api\V1\Admin;
 
 use App\Enums\OrderStatusEnum;
+use App\Enums\PaymentStatusEnum;
 use App\Http\Controllers\Controller;
 use App\Models\BusinessExpense;
 use App\Models\CashRegisterCut;
 use App\Models\DirectSale;
 use App\Models\Order;
+use App\Models\Shipment;
 use App\Services\Finance\AdminFinanceService;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
@@ -52,7 +54,7 @@ class AdminFinanceDashboardController extends Controller
         );
 
         $query = Order::query()
-            ->with(['user:id,name,email', 'items', 'payments'])
+            ->with(['user:id,name,email', 'items', 'payments', 'shipments'])
             ->orderByDesc('created_at')
             ->orderByDesc('id');
 
@@ -98,7 +100,17 @@ class AdminFinanceDashboardController extends Controller
             });
         }
 
-        $summaryOrders = (clone $query)->get(['id', 'status', 'paid_at', 'grand_total_mxn']);
+        $summaryOrders = (clone $query)->with(['payments', 'shipments'])->get([
+            'id',
+            'status',
+            'paid_at',
+            'subtotal_mxn',
+            'discount_total_mxn',
+            'items_tax_total_mxn',
+            'shipping_total_mxn',
+            'shipping_tax_mxn',
+            'grand_total_mxn',
+        ]);
         $paidOrders = $summaryOrders->filter(
             fn (Order $o) => $o->paid_at !== null
                 && ! in_array($o->status, [OrderStatusEnum::Cancelled, OrderStatusEnum::Refunded], true)
@@ -111,6 +123,34 @@ class AdminFinanceDashboardController extends Controller
         $paidTotal = round((float) $paidOrders->sum(fn (Order $o) => (float) $o->grand_total_mxn), 2);
         $pendingTotal = round((float) $pendingOrders->sum(fn (Order $o) => (float) $o->grand_total_mxn), 2);
         $paidCount = $paidOrders->count();
+
+        $coffeeRevenueTotal = round(
+            (float) $paidOrders->sum(
+                fn (Order $o): float => (float) $o->subtotal_mxn - (float) $o->discount_total_mxn + (float) $o->items_tax_total_mxn
+            ),
+            2
+        );
+        $shippingRevenueTotal = round(
+            (float) $paidOrders->sum(
+                fn (Order $o): float => (float) $o->shipping_total_mxn + (float) $o->shipping_tax_mxn
+            ),
+            2
+        );
+        $gatewayFeesTotal = 0.0;
+        $shippingLabelsCostTotal = 0.0;
+        foreach ($paidOrders as $po) {
+            foreach ($po->payments->where('status', PaymentStatusEnum::Succeeded) as $p) {
+                $gatewayFeesTotal += (float) $p->gateway_fee_mxn + (float) $p->gateway_fee_vat_mxn;
+            }
+            foreach ($po->shipments as $sh) {
+                if ($sh->actual_label_cost_mxn !== null) {
+                    $shippingLabelsCostTotal += (float) $sh->actual_label_cost_mxn;
+                }
+            }
+        }
+        $gatewayFeesTotal = round($gatewayFeesTotal, 2);
+        $shippingLabelsCostTotal = round($shippingLabelsCostTotal, 2);
+        $netAfterFeesAndShipping = round($paidTotal - $gatewayFeesTotal - $shippingLabelsCostTotal, 2);
 
         $perPage = max(10, min(50, $request->integer('per_page', 20)));
         $paginator = $query->paginate($perPage);
@@ -129,6 +169,23 @@ class AdminFinanceDashboardController extends Controller
             $isCancelled = in_array($order->status, [OrderStatusEnum::Cancelled, OrderStatusEnum::Refunded], true);
             $isPaid = $order->paid_at !== null && ! $isCancelled;
 
+            $coffeeRevenue = round(
+                (float) $order->subtotal_mxn - (float) $order->discount_total_mxn + (float) $order->items_tax_total_mxn,
+                2
+            );
+            $shippingWithTax = round((float) $order->shipping_total_mxn + (float) $order->shipping_tax_mxn, 2);
+            $gatewayFee = round(
+                (float) $order->payments
+                    ->where('status', PaymentStatusEnum::Succeeded)
+                    ->sum(fn ($p): float => (float) $p->gateway_fee_mxn + (float) $p->gateway_fee_vat_mxn),
+                2
+            );
+            $hasLabelCost = $order->shipments->contains(fn (Shipment $s): bool => $s->actual_label_cost_mxn !== null);
+            $labelCost = $hasLabelCost
+                ? round((float) $order->shipments->sum(fn (Shipment $s): float => (float) ($s->actual_label_cost_mxn ?? 0)), 2)
+                : null;
+            $netAfterFees = round((float) $order->grand_total_mxn - $gatewayFee - ($labelCost ?? 0.0), 2);
+
             return [
                 'id' => $order->id,
                 'order_number' => $order->order_number,
@@ -145,9 +202,14 @@ class AdminFinanceDashboardController extends Controller
                 'payment_status' => $isCancelled ? 'cancelled' : ($isPaid ? 'paid' : 'pending'),
                 'is_paid' => $isPaid,
                 'subtotal_mxn' => (float) $order->subtotal_mxn,
+                'coffee_revenue_mxn' => $coffeeRevenue,
                 'shipping_mxn' => (float) $order->shipping_total_mxn,
+                'shipping_with_tax_mxn' => $shippingWithTax,
                 'tax_mxn' => round((float) $order->items_tax_total_mxn + (float) $order->shipping_tax_mxn, 2),
                 'discount_mxn' => (float) $order->discount_total_mxn,
+                'gateway_fee_mxn' => $gatewayFee,
+                'label_cost_mxn' => $labelCost,
+                'net_after_fees_mxn' => $netAfterFees,
                 'grand_total_mxn' => (float) $order->grand_total_mxn,
                 'has_subscription' => $order->items->contains(fn ($i) => (bool) $i->is_subscription),
                 'units_count' => (int) $order->items->sum('quantity'),
@@ -173,6 +235,11 @@ class AdminFinanceDashboardController extends Controller
                 'orders_count' => $summaryOrders->count(),
                 'paid_count' => $paidCount,
                 'paid_total_mxn' => $paidTotal,
+                'coffee_revenue_mxn' => $coffeeRevenueTotal,
+                'shipping_revenue_mxn' => $shippingRevenueTotal,
+                'gateway_fees_mxn' => $gatewayFeesTotal,
+                'shipping_labels_cost_mxn' => $shippingLabelsCostTotal,
+                'net_after_fees_and_shipping_mxn' => $netAfterFeesAndShipping,
                 'pending_count' => $pendingOrders->count(),
                 'pending_total_mxn' => $pendingTotal,
                 'avg_ticket_mxn' => $paidCount > 0 ? round($paidTotal / $paidCount, 2) : 0.0,
@@ -339,7 +406,12 @@ class AdminFinanceDashboardController extends Controller
             fputcsv($out, ['Periodo', $period['label'], $period['start']?->toDateString() ?? 'Inicio', $period['end']?->toDateString() ?? 'Hoy']);
             fputcsv($out, []);
             fputcsv($out, ['RESUMEN']);
-            fputcsv($out, ['Ingresos Tienda Online (MXN)', $flow['online_revenue_mxn']]);
+            fputcsv($out, ['Ingresos Tienda Online Bruto (MXN)', $flow['online_revenue_mxn']]);
+            fputcsv($out, ['Ventas de Café Online (MXN)', $flow['online_products_revenue_mxn']]);
+            fputcsv($out, ['Envíos Cobrados Online c/IVA (MXN)', $flow['online_shipping_revenue_mxn']]);
+            fputcsv($out, ['Comisiones Stripe c/IVA (MXN)', $flow['online_gateway_fees_mxn']]);
+            fputcsv($out, ['Costo Real de Guías / Envíos (MXN)', $flow['effective_shipping_cost_mxn']]);
+            fputcsv($out, ['Balance Neto de Envíos (MXN)', $flow['shipping_net_balance_mxn']]);
             fputcsv($out, ['Ingresos Venta Directa Pagada (MXN)', $flow['direct_sales_revenue_mxn']]);
             fputcsv($out, ['Total Ingresos Pagados (MXN)', $flow['total_revenue_paid_mxn']]);
             fputcsv($out, ['Por Cobrar Venta Directa (MXN)', $flow['pending_payments_mxn']]);

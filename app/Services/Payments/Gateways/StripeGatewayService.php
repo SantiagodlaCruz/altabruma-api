@@ -15,6 +15,7 @@ use App\Models\CustomerPaymentMethod;
 use App\Models\Order;
 use App\Models\Payment;
 use App\Models\User;
+use App\Services\Payments\StripeFeeCalculator;
 use Illuminate\Http\Request;
 use Illuminate\Support\Str;
 use Stripe\Exception\ApiErrorException;
@@ -232,7 +233,7 @@ class StripeGatewayService implements PaymentGatewayContract
     }
 
     /**
-     * Consulta un PaymentIntent en Stripe para verificar su estado y extraer tarjeta/cargo.
+     * Consulta un PaymentIntent en Stripe para verificar su estado y extraer tarjeta/cargo y comisión real.
      *
      * @return array{
      *   status: string,
@@ -242,6 +243,7 @@ class StripeGatewayService implements PaymentGatewayContract
      *   card_last_four: string|null,
      *   exp_month: int|null,
      *   exp_year: int|null,
+     *   fee_breakdown: array{gateway_fee_mxn: float, gateway_fee_vat_mxn: float, net_received_mxn: float, is_estimated: bool}|null,
      *   raw: array<string, mixed>
      * }
      */
@@ -249,7 +251,7 @@ class StripeGatewayService implements PaymentGatewayContract
     {
         try {
             $pi = $this->client()->paymentIntents->retrieve($paymentIntentId, [
-                'expand' => ['payment_method', 'latest_charge'],
+                'expand' => ['payment_method', 'latest_charge.balance_transaction'],
             ]);
 
             $paymentMethod = $pi->payment_method;
@@ -259,6 +261,15 @@ class StripeGatewayService implements PaymentGatewayContract
             $latestCharge = $pi->latest_charge;
             $chargeId = is_object($latestCharge) ? ($latestCharge->id ?? null) : (is_string($latestCharge) ? $latestCharge : null);
 
+            $feeBreakdown = null;
+            if (is_object($latestCharge) && isset($latestCharge->balance_transaction) && is_object($latestCharge->balance_transaction)) {
+                $amountMxn = ((float) ($pi->amount_received ?: $pi->amount)) / 100;
+                $feeBreakdown = StripeFeeCalculator::fromBalanceTransaction(
+                    $latestCharge->balance_transaction->toArray(),
+                    $amountMxn
+                );
+            }
+
             return [
                 'status' => (string) $pi->status,
                 'charge_id' => $chargeId,
@@ -267,11 +278,59 @@ class StripeGatewayService implements PaymentGatewayContract
                 'card_last_four' => $card?->last4 ? (string) $card->last4 : null,
                 'exp_month' => $card?->exp_month ? (int) $card->exp_month : null,
                 'exp_year' => $card?->exp_year ? (int) $card->exp_year : null,
+                'fee_breakdown' => $feeBreakdown,
                 'raw' => $pi->toArray(),
             ];
         } catch (ApiErrorException $e) {
             throw new PaymentGatewayException('No se pudo verificar el estado del pago en Stripe: ' . $e->getMessage(), 0, $e);
         }
+    }
+
+    /**
+     * Intenta obtener la comisión real de un cargo desde el webhook embebido o consultando Stripe.
+     *
+     * @param  array<string, mixed>|null  $webhookDataObject
+     * @return array{gateway_fee_mxn: float, gateway_fee_vat_mxn: float, net_received_mxn: float, is_estimated: bool}|null
+     */
+    public function tryFetchChargeFeeBreakdown(?string $chargeId, float $amountMxn, ?array $webhookDataObject = null): ?array
+    {
+        if (is_array($webhookDataObject)) {
+            $embedded = $webhookDataObject['balance_transaction']
+                ?? $webhookDataObject['latest_charge']['balance_transaction']
+                ?? $webhookDataObject['charges']['data'][0]['balance_transaction']
+                ?? null;
+
+            if (is_array($embedded)) {
+                $parsed = StripeFeeCalculator::fromBalanceTransaction($embedded, $amountMxn);
+                if ($parsed !== null) {
+                    return $parsed;
+                }
+            }
+        }
+
+        if (
+            $this->isLiveStripeConfigured()
+            && is_string($chargeId)
+            && (str_starts_with($chargeId, 'ch_') || str_starts_with($chargeId, 'py_'))
+            && ! str_starts_with($chargeId, 'ch_sim_')
+        ) {
+            try {
+                $charge = $this->client()->charges->retrieve($chargeId, [
+                    'expand' => ['balance_transaction'],
+                ]);
+
+                if (isset($charge->balance_transaction) && is_object($charge->balance_transaction)) {
+                    return StripeFeeCalculator::fromBalanceTransaction(
+                        $charge->balance_transaction->toArray(),
+                        $amountMxn
+                    );
+                }
+            } catch (\Throwable) {
+                return null;
+            }
+        }
+
+        return null;
     }
 
     public function createOrGetCustomer(User $user): string

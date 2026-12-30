@@ -12,6 +12,7 @@ use App\Enums\PaymentStatusEnum;
 use App\Models\OrderStatusHistory;
 use App\Models\Payment;
 use App\Models\WebhookEvent;
+use App\Services\Payments\Gateways\StripeGatewayService;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
@@ -40,14 +41,22 @@ class ProcessStripeWebhookJob implements ShouldQueue
         $eventType = $event->event_type;
         $dataObject = $payload['data']['object'] ?? $payload;
 
-        $intentId = $dataObject['id'] ?? null;
+        $intentId = $eventType === 'charge.succeeded'
+            ? ($dataObject['payment_intent'] ?? ($dataObject['id'] ?? null))
+            : ($dataObject['id'] ?? null);
 
         if (in_array($eventType, ['payment_intent.succeeded', 'charge.succeeded'], true) && $intentId) {
-            DB::transaction(function () use ($intentId, $event, $dataObject, $confirmOrderPaymentAction) {
+            DB::transaction(function () use ($intentId, $event, $eventType, $dataObject, $confirmOrderPaymentAction) {
                 $payment = Payment::where('gateway_payment_intent_id', $intentId)->lockForUpdate()->first();
 
                 if ($payment) {
-                    $chargeId = $dataObject['latest_charge'] ?? ($dataObject['charge'] ?? null);
+                    $chargeId = $eventType === 'charge.succeeded'
+                        ? ($dataObject['id'] ?? ($dataObject['charge'] ?? null))
+                        : ($dataObject['latest_charge'] ?? ($dataObject['charge'] ?? null));
+                    if (is_array($chargeId)) {
+                        $chargeId = $chargeId['id'] ?? null;
+                    }
+
                     $card = $dataObject['charges']['data'][0]['payment_method_details']['card']
                         ?? $dataObject['payment_method_details']['card']
                         ?? null;
@@ -63,11 +72,18 @@ class ProcessStripeWebhookJob implements ShouldQueue
                         ];
                     }
 
+                    $feeBreakdown = app(StripeGatewayService::class)->tryFetchChargeFeeBreakdown(
+                        is_string($chargeId) ? $chargeId : null,
+                        (float) $payment->amount_mxn,
+                        is_array($dataObject) ? $dataObject : null
+                    );
+
                     $confirmOrderPaymentAction->execute(
                         payment: $payment,
-                        gatewayChargeId: $chargeId,
+                        gatewayChargeId: is_string($chargeId) ? $chargeId : null,
                         cardDetails: $cardDetails,
-                        comment: 'Pago confirmado exitosamente vía Webhook de Stripe México.'
+                        comment: 'Pago confirmado exitosamente vía Webhook de Stripe México.',
+                        feeBreakdown: $feeBreakdown,
                     );
                 }
 

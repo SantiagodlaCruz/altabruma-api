@@ -20,6 +20,7 @@ use App\Models\OrderItem;
 use App\Models\OrderStatusHistory;
 use App\Models\Payment;
 use App\Models\Shipment;
+use App\Services\Payments\StripeFeeCalculator;
 use App\Services\Storage\AttachmentService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -180,10 +181,14 @@ class AdminOrderController extends Controller
                     ->first();
 
                 if ($pendingPayment) {
+                    $isManualOutsideGateway = $pendingPayment->payment_method_type === PaymentMethodTypeEnum::SpeiTransfer
+                        && (($pendingPayment->raw_gateway_response['mode'] ?? 'sandbox') !== 'stripe');
+
                     $confirmPaymentAction->execute(
                         payment: $pendingPayment,
                         gatewayChargeId: $pendingPayment->gateway_charge_id ?? ('adm_' . Str::lower(Str::random(12))),
-                        comment: $comment ?? 'Pago confirmado manualmente por administración.'
+                        comment: $comment ?? 'Pago confirmado manualmente por administración.',
+                        isManualOutsideGateway: $isManualOutsideGateway,
                     );
 
                     $latestHistory = OrderStatusHistory::where('order_id', $lockedOrder->id)->latest('id')->first();
@@ -490,6 +495,45 @@ class AdminOrderController extends Controller
      */
     private function formatOrderDetail(Order $order): array
     {
+        $productsRevenue = round(
+            (float) $order->subtotal_mxn - (float) $order->discount_total_mxn + (float) $order->items_tax_total_mxn,
+            2
+        );
+        $shippingCharged = round((float) $order->shipping_total_mxn + (float) $order->shipping_tax_mxn, 2);
+
+        $succeededPayments = $order->payments->where('status', PaymentStatusEnum::Succeeded);
+        if ($succeededPayments->isNotEmpty()) {
+            $feeBase = round((float) $succeededPayments->sum('gateway_fee_mxn'), 2);
+            $feeVat = round((float) $succeededPayments->sum('gateway_fee_vat_mxn'), 2);
+            $isFeeEstimated = false;
+        } else {
+            /** @var Payment|null $latestPayment */
+            $latestPayment = $order->payments->sortByDesc('id')->first();
+            if ($latestPayment && $latestPayment->gateway->value === 'stripe') {
+                $isManualOutsideGateway = $latestPayment->payment_method_type === PaymentMethodTypeEnum::SpeiTransfer
+                    && (($latestPayment->raw_gateway_response['mode'] ?? 'sandbox') !== 'stripe');
+                $est = StripeFeeCalculator::estimateForStripeMexico(
+                    $latestPayment->payment_method_type,
+                    (float) $order->grand_total_mxn,
+                    $isManualOutsideGateway
+                );
+                $feeBase = $est['gateway_fee_mxn'];
+                $feeVat = $est['gateway_fee_vat_mxn'];
+                $isFeeEstimated = $est['is_estimated'];
+            } else {
+                $feeBase = 0.0;
+                $feeVat = 0.0;
+                $isFeeEstimated = false;
+            }
+        }
+
+        $feeTotal = round($feeBase + $feeVat, 2);
+        $hasLabelCost = $order->shipments->contains(fn (Shipment $s): bool => $s->actual_label_cost_mxn !== null);
+        $labelCost = $hasLabelCost
+            ? round((float) $order->shipments->sum(fn (Shipment $s): float => (float) ($s->actual_label_cost_mxn ?? 0)), 2)
+            : null;
+        $netAfterAll = round((float) $order->grand_total_mxn - $feeTotal - ($labelCost ?? 0.0), 2);
+
         return [
             ...$this->formatOrderListItem($order),
             'total_weight_grams' => self::resolveOrderWeightGrams($order),
@@ -501,6 +545,17 @@ class AdminOrderController extends Controller
                 'items_tax_total_mxn' => (float) $order->items_tax_total_mxn,
                 'grand_total_mxn' => (float) $order->grand_total_mxn,
                 'coupon_code' => $order->coupon_code_snapshot,
+            ],
+            'net_breakdown' => [
+                'products_revenue_mxn' => $productsRevenue,
+                'shipping_charged_mxn' => $shippingCharged,
+                'gateway_fee_base_mxn' => $feeBase,
+                'gateway_fee_vat_mxn' => $feeVat,
+                'gateway_fee_total_mxn' => $feeTotal,
+                'is_fee_estimated' => $isFeeEstimated,
+                'shipping_label_cost_mxn' => $labelCost,
+                'shipping_balance_mxn' => $labelCost !== null ? round($shippingCharged - $labelCost, 2) : null,
+                'net_after_fees_and_shipping_mxn' => $netAfterAll,
             ],
             'shipping_address' => $order->shipping_address_snapshot,
             'payment_receipts' => $order->relationLoaded('attachments')
@@ -546,6 +601,10 @@ class AdminOrderController extends Controller
                 'payment_intent_id' => $p->gateway_payment_intent_id,
                 'status' => $p->status->value,
                 'amount_mxn' => (float) $p->amount_mxn,
+                'gateway_fee_mxn' => (float) $p->gateway_fee_mxn,
+                'gateway_fee_vat_mxn' => (float) $p->gateway_fee_vat_mxn,
+                'gateway_fee_total_mxn' => round((float) $p->gateway_fee_mxn + (float) $p->gateway_fee_vat_mxn, 2),
+                'net_received_mxn' => $p->net_received_mxn !== null ? (float) $p->net_received_mxn : null,
                 'spei_clabe' => $p->spei_clabe_reference,
                 'spei_bank' => $p->spei_bank_name,
                 'failure_code' => $p->failure_code,

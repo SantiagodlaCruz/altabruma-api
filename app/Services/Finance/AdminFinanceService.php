@@ -5,12 +5,15 @@ declare(strict_types=1);
 namespace App\Services\Finance;
 
 use App\Enums\OrderStatusEnum;
+use App\Enums\PaymentStatusEnum;
 use App\Models\AdminProductTariff;
 use App\Models\BusinessExpense;
 use App\Models\CashRegisterCut;
 use App\Models\DirectSale;
 use App\Models\Order;
 use App\Models\OrderSetting;
+use App\Models\Payment;
+use App\Models\Shipment;
 use App\Models\User;
 use Carbon\Carbon;
 use Illuminate\Support\Collection;
@@ -132,7 +135,7 @@ class AdminFinanceService
     public function getPaidOnlineOrders(?Carbon $start, ?Carbon $end): Collection
     {
         $query = Order::query()
-            ->with(['items', 'user:id,name'])
+            ->with(['items', 'user:id,name', 'payments', 'shipments'])
             ->whereNotNull('paid_at')
             ->whereNotIn('status', [
                 OrderStatusEnum::Cancelled->value,
@@ -212,6 +215,38 @@ class AdminFinanceService
         $expenses = $this->getExpensesInRange($start, $end, $userId);
 
         $onlineRevenue = round((float) $onlineOrders->sum(fn (Order $o) => (float) $o->grand_total_mxn), 2);
+        $onlineProductsRevenue = round(
+            (float) $onlineOrders->sum(
+                fn (Order $o): float => (float) $o->subtotal_mxn - (float) $o->discount_total_mxn + (float) $o->items_tax_total_mxn
+            ),
+            2
+        );
+        $onlineShippingBase = round((float) $onlineOrders->sum(fn (Order $o): float => (float) $o->shipping_total_mxn), 2);
+        $onlineShippingTax = round((float) $onlineOrders->sum(fn (Order $o): float => (float) $o->shipping_tax_mxn), 2);
+        $onlineShippingRevenue = round($onlineShippingBase + $onlineShippingTax, 2);
+
+        $onlineGatewayFeeBase = 0.0;
+        $onlineGatewayFeeVat = 0.0;
+        $shipmentsLabelCost = 0.0;
+
+        foreach ($onlineOrders as $order) {
+            foreach ($order->payments->where('status', PaymentStatusEnum::Succeeded) as $payment) {
+                $onlineGatewayFeeBase += (float) $payment->gateway_fee_mxn;
+                $onlineGatewayFeeVat += (float) $payment->gateway_fee_vat_mxn;
+            }
+            foreach ($order->shipments as $shipment) {
+                if ($shipment->actual_label_cost_mxn !== null) {
+                    $shipmentsLabelCost += (float) $shipment->actual_label_cost_mxn;
+                }
+            }
+        }
+
+        $onlineGatewayFeeBase = round($onlineGatewayFeeBase, 2);
+        $onlineGatewayFeeVat = round($onlineGatewayFeeVat, 2);
+        $onlineGatewayFees = round($onlineGatewayFeeBase + $onlineGatewayFeeVat, 2);
+        $onlineNetReceived = round($onlineRevenue - $onlineGatewayFees, 2);
+        $shipmentsLabelCost = round($shipmentsLabelCost, 2);
+
         $paidDirectSales = $directSales->where('payment_status', 'paid');
         $pendingDirectSales = $directSales->where('payment_status', 'pending');
 
@@ -223,6 +258,16 @@ class AdminFinanceService
             (float) $expenses->where('entry_type', 'expense')->sum(fn (BusinessExpense $e) => (float) $e->amount_mxn),
             2
         );
+        $shippingExpenses = round(
+            (float) $expenses
+                ->where('entry_type', 'expense')
+                ->where('category', 'envios')
+                ->sum(fn (BusinessExpense $e) => (float) $e->amount_mxn),
+            2
+        );
+        $effectiveShippingCost = round(max($shippingExpenses, $shipmentsLabelCost), 2);
+        $shippingNetBalance = round($onlineShippingRevenue - $effectiveShippingCost, 2);
+
         $capitalContributions = round(
             (float) $expenses->where('entry_type', 'capital_contribution')->sum(fn (BusinessExpense $e) => (float) $e->amount_mxn),
             2
@@ -233,10 +278,10 @@ class AdminFinanceService
         );
 
         $totalRevenuePaid = round($onlineRevenue + $directRevenuePaid, 2);
-        $netProfit = round($totalRevenuePaid - $operatingExpenses, 2);
+        $netProfit = round($totalRevenuePaid - $operatingExpenses - $onlineGatewayFees, 2);
         $profitMargin = $totalRevenuePaid > 0 ? round(($netProfit / $totalRevenuePaid) * 100, 1) : 0.0;
 
-        // Desglose por ubicación del dinero: Banco / Digital (Online, transfer, card) vs. Efectivo
+        // Desglose por ubicación del dinero: Banco / Digital (Online neto tras Stripe, transfer, card) vs. Efectivo
         $bankDirectInflows = (float) $paidDirectSales
             ->whereIn('payment_method', ['transfer', 'card'])
             ->sum(fn (DirectSale $s) => (float) $s->subtotal_mxn);
@@ -262,7 +307,7 @@ class AdminFinanceService
             ->where('payment_method', 'cash')
             ->sum(fn (BusinessExpense $e) => (float) $e->amount_mxn);
 
-        $bankInflows = round($onlineRevenue + $bankDirectInflows + $bankCapital, 2);
+        $bankInflows = round($onlineNetReceived + $bankDirectInflows + $bankCapital, 2);
         $cashInflows = round($cashDirectInflows + $cashCapital, 2);
         $bankOutflows = round($bankOutflows, 2);
         $cashOutflows = round($cashOutflows, 2);
@@ -272,6 +317,18 @@ class AdminFinanceService
             'direct_sales' => $directSales,
             'expenses' => $expenses,
             'online_revenue_mxn' => $onlineRevenue,
+            'online_products_revenue_mxn' => $onlineProductsRevenue,
+            'online_shipping_base_mxn' => $onlineShippingBase,
+            'online_shipping_tax_mxn' => $onlineShippingTax,
+            'online_shipping_revenue_mxn' => $onlineShippingRevenue,
+            'online_gateway_fee_base_mxn' => $onlineGatewayFeeBase,
+            'online_gateway_fee_vat_mxn' => $onlineGatewayFeeVat,
+            'online_gateway_fees_mxn' => $onlineGatewayFees,
+            'online_net_received_mxn' => $onlineNetReceived,
+            'shipping_expenses_mxn' => $shippingExpenses,
+            'shipments_label_cost_mxn' => $shipmentsLabelCost,
+            'effective_shipping_cost_mxn' => $effectiveShippingCost,
+            'shipping_net_balance_mxn' => $shippingNetBalance,
             'online_orders_count' => $onlineOrders->count(),
             'direct_sales_revenue_mxn' => $directRevenuePaid,
             'direct_sales_cost_mxn' => $directCostPaid,
@@ -324,6 +381,7 @@ class AdminFinanceService
             + $flow['direct_sales_revenue_mxn']
             + $flow['capital_contributions_mxn']
             - $flow['total_expenses_mxn']
+            - $flow['online_gateway_fees_mxn']
             - $flow['withdrawals_mxn'],
             2
         );
@@ -335,6 +393,8 @@ class AdminFinanceService
             'opening_source' => $openingSource,
             'previous_cut_number' => $previousCut?->cut_number,
             'online_revenue_mxn' => $flow['online_revenue_mxn'],
+            'online_net_received_mxn' => $flow['online_net_received_mxn'],
+            'gateway_fees_mxn' => $flow['online_gateway_fees_mxn'],
             'direct_sales_revenue_mxn' => $flow['direct_sales_revenue_mxn'],
             'capital_contributions_mxn' => $flow['capital_contributions_mxn'],
             'total_expenses_mxn' => $flow['total_expenses_mxn'],
@@ -486,6 +546,7 @@ class AdminFinanceService
                     'direct_sales_revenue_mxn' => 0.0,
                     'total_revenue_mxn' => 0.0,
                     'expenses_mxn' => 0.0,
+                    'gateway_fees_mxn' => 0.0,
                     'net_profit_mxn' => 0.0,
                 ];
             }
@@ -498,6 +559,9 @@ class AdminFinanceService
             $ym = $order->paid_at->format('Y-m');
             $ensureMonth($ym);
             $months[$ym]['online_revenue_mxn'] += (float) $order->grand_total_mxn;
+            foreach ($order->payments->where('status', PaymentStatusEnum::Succeeded) as $payment) {
+                $months[$ym]['gateway_fees_mxn'] += (float) $payment->gateway_fee_mxn + (float) $payment->gateway_fee_vat_mxn;
+            }
         }
 
         foreach ($flow['direct_sales']->where('payment_status', 'paid') as $sale) {
@@ -519,7 +583,8 @@ class AdminFinanceService
             $row['direct_sales_revenue_mxn'] = round($row['direct_sales_revenue_mxn'], 2);
             $row['total_revenue_mxn'] = round($row['online_revenue_mxn'] + $row['direct_sales_revenue_mxn'], 2);
             $row['expenses_mxn'] = round($row['expenses_mxn'], 2);
-            $row['net_profit_mxn'] = round($row['total_revenue_mxn'] - $row['expenses_mxn'], 2);
+            $row['gateway_fees_mxn'] = round($row['gateway_fees_mxn'], 2);
+            $row['net_profit_mxn'] = round($row['total_revenue_mxn'] - $row['expenses_mxn'] - $row['gateway_fees_mxn'], 2);
 
             return $row;
         }, $months));
@@ -624,6 +689,18 @@ class AdminFinanceService
             ],
             'kpis' => [
                 'online_revenue_mxn' => $flow['online_revenue_mxn'],
+                'online_products_revenue_mxn' => $flow['online_products_revenue_mxn'],
+                'online_shipping_base_mxn' => $flow['online_shipping_base_mxn'],
+                'online_shipping_tax_mxn' => $flow['online_shipping_tax_mxn'],
+                'online_shipping_revenue_mxn' => $flow['online_shipping_revenue_mxn'],
+                'online_gateway_fee_base_mxn' => $flow['online_gateway_fee_base_mxn'],
+                'online_gateway_fee_vat_mxn' => $flow['online_gateway_fee_vat_mxn'],
+                'online_gateway_fees_mxn' => $flow['online_gateway_fees_mxn'],
+                'online_net_received_mxn' => $flow['online_net_received_mxn'],
+                'shipping_expenses_mxn' => $flow['shipping_expenses_mxn'],
+                'shipments_label_cost_mxn' => $flow['shipments_label_cost_mxn'],
+                'effective_shipping_cost_mxn' => $flow['effective_shipping_cost_mxn'],
+                'shipping_net_balance_mxn' => $flow['shipping_net_balance_mxn'],
                 'online_orders_count' => $flow['online_orders_count'],
                 'direct_sales_revenue_mxn' => $flow['direct_sales_revenue_mxn'],
                 'direct_sales_paid_count' => $flow['direct_sales_paid_count'],

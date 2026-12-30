@@ -170,6 +170,7 @@ Route::prefix('v1')->group(function () {
             Route::delete('/expenses/{expense}', [AdminExpenseController::class, 'destroy']);
 
             Route::get('/tariffs', [AdminTariffController::class, 'index']);
+            Route::put('/tariffs/storefront-settings', [AdminTariffController::class, 'updateStorefrontSettings']);
             Route::post('/tariffs/bulk-coffee-cost', [AdminTariffController::class, 'bulkUpdateCoffeeCost']);
             Route::patch('/tariffs/{tariff}', [AdminTariffController::class, 'update']);
         });
@@ -178,6 +179,7 @@ Route::prefix('v1')->group(function () {
         Route::middleware(['role:super_admin|admin'])->prefix('inventory-panel')->group(function () {
             Route::get('/overview', [AdminSimpleInventoryController::class, 'overview']);
             Route::post('/lots', [AdminSimpleInventoryController::class, 'storeCoffeeLot']);
+            Route::patch('/lots/{lot}', [AdminSimpleInventoryController::class, 'updateCoffeeLot']);
             Route::post('/lots/{lot}/pack', [AdminSimpleInventoryController::class, 'packFromLot']);
             Route::delete('/lots/{lot}', [AdminSimpleInventoryController::class, 'destroyCoffeeLot']);
             Route::post('/entries', [AdminSimpleInventoryController::class, 'recordEntry']);

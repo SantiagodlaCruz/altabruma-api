@@ -13,9 +13,19 @@ class OrderSettingsSeeder extends Seeder
     {
         $settings = [
             [
+                'setting_key' => 'base_shipping_cost_mxn',
+                'setting_value' => ['value' => 150.00],
+                'description' => 'Costo base de envío estándar nacional sin IVA en MXN.',
+            ],
+            [
                 'setting_key' => 'free_shipping_threshold_mxn',
                 'setting_value' => ['value' => 999.00],
                 'description' => 'Monto mínimo de compra para envío gratuito nacional en MXN.',
+            ],
+            [
+                'setting_key' => 'spei_discount_percent',
+                'setting_value' => ['value' => 0.0],
+                'description' => 'Porcentaje de descuento incentivo al pagar por transferencia SPEI (0 = desactivado).',
             ],
             [
                 'setting_key' => 'spei_reservation_hours',
@@ -45,7 +55,7 @@ class OrderSettingsSeeder extends Seeder
         ];
 
         foreach ($settings as $setting) {
-            OrderSetting::updateOrCreate(
+            OrderSetting::firstOrCreate(
                 ['setting_key' => $setting['setting_key']],
                 [
                     'setting_value' => $setting['setting_value'],

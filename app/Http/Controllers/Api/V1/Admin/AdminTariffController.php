@@ -7,6 +7,7 @@ namespace App\Http\Controllers\Api\V1\Admin;
 use App\Http\Controllers\Controller;
 use App\Models\AdminProductTariff;
 use App\Models\InventoryCostLot;
+use App\Models\OrderSetting;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
@@ -22,7 +23,67 @@ class AdminTariffController extends Controller
 
         return response()->json([
             'tariffs' => $tariffs,
+            'storefront_settings' => $this->getStorefrontSettings(),
         ]);
+    }
+
+    public function updateStorefrontSettings(Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'base_shipping_cost_mxn' => ['required', 'numeric', 'min:0', 'max:5000'],
+            'free_shipping_threshold_mxn' => ['required', 'numeric', 'min:0', 'max:50000'],
+            'spei_discount_percent' => ['required', 'numeric', 'min:0', 'max:50'],
+        ], [
+            'base_shipping_cost_mxn.required' => 'Indica el costo base de envío.',
+            'free_shipping_threshold_mxn.required' => 'Indica el monto mínimo para envío gratis.',
+            'spei_discount_percent.max' => 'El descuento por SPEI no puede exceder el 50%.',
+        ]);
+
+        $userId = $request->user()?->id;
+
+        OrderSetting::updateOrCreate(
+            ['setting_key' => 'base_shipping_cost_mxn'],
+            [
+                'setting_value' => ['value' => round((float) $validated['base_shipping_cost_mxn'], 2)],
+                'description' => 'Costo base de envío estándar nacional sin IVA en MXN.',
+                'updated_by_user_id' => $userId,
+            ]
+        );
+
+        OrderSetting::updateOrCreate(
+            ['setting_key' => 'free_shipping_threshold_mxn'],
+            [
+                'setting_value' => ['value' => round((float) $validated['free_shipping_threshold_mxn'], 2)],
+                'description' => 'Monto mínimo de compra para envío gratuito nacional en MXN.',
+                'updated_by_user_id' => $userId,
+            ]
+        );
+
+        OrderSetting::updateOrCreate(
+            ['setting_key' => 'spei_discount_percent'],
+            [
+                'setting_value' => ['value' => round((float) $validated['spei_discount_percent'], 2)],
+                'description' => 'Porcentaje de descuento incentivo al pagar por transferencia SPEI (0 = desactivado).',
+                'updated_by_user_id' => $userId,
+            ]
+        );
+
+        return response()->json([
+            'message' => 'Configuración de envío e incentivo SPEI guardada correctamente.',
+            'storefront_settings' => $this->getStorefrontSettings(),
+        ]);
+    }
+
+    /**
+     * @return array{base_shipping_cost_mxn: float, free_shipping_threshold_mxn: float, spei_discount_percent: float}
+     */
+    private function getStorefrontSettings(): array
+    {
+        return [
+            'base_shipping_cost_mxn' => (float) OrderSetting::get('base_shipping_cost_mxn', 150.00),
+            'free_shipping_threshold_mxn' => (float) OrderSetting::get('free_shipping_threshold_mxn', 999.00),
+            'spei_discount_percent' => (float) OrderSetting::get('spei_discount_percent', 0.0),
+        ];
     }
 
     public function bulkUpdateCoffeeCost(Request $request): JsonResponse

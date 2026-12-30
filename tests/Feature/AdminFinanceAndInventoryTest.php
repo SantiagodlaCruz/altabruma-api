@@ -656,4 +656,87 @@ class AdminFinanceAndInventoryTest extends TestCase
             ->assertOk();
         $this->assertSoftDeleted('business_assets', ['id' => $existingId]);
     }
+
+    public function test_admin_can_update_unpacked_coffee_lot_and_cannot_update_after_packing(): void
+    {
+        $created = $this->withToken($this->adminToken)->postJson('/api/v1/admin/inventory-panel/lots', [
+            'category_label' => 'Premium',
+            'received_at' => '2026-12-28',
+            'lot_code' => '28122026',
+            'green_weight_kg' => 10,
+            'roasted_weight_kg' => 7,
+            'green_total_cost_mxn' => 1400,
+            'extra_cost_mxn' => 200,
+            'also_record_expense' => true,
+            'payment_method' => 'transfer',
+            'notes' => 'Original',
+        ])->assertCreated();
+
+        $lotId = (int) $created->json('lot.id');
+        $expenseId = (int) $created->json('lot.business_expense_id');
+        $this->assertTrue((bool) $created->json('lot.can_edit'));
+        $this->assertDatabaseHas('business_expenses', [
+            'id' => $expenseId,
+            'amount_mxn' => 1600.00,
+            'payment_method' => 'transfer',
+        ]);
+
+        // Editar lote y actualizar gasto vinculado en sitio (sin duplicar)
+        $updated = $this->withToken($this->adminToken)->patchJson("/api/v1/admin/inventory-panel/lots/{$lotId}", [
+            'category_label' => 'Premium',
+            'received_at' => '2026-12-28',
+            'lot_code' => '28122026',
+            'green_weight_kg' => 10,
+            'roasted_weight_kg' => 8,
+            'green_total_cost_mxn' => 1500,
+            'extra_cost_mxn' => 300,
+            'also_record_expense' => true,
+            'payment_method' => 'card',
+            'notes' => 'Corregido',
+        ])->assertOk();
+
+        $this->assertEquals(8.0, (float) $updated->json('lot.roasted_weight_kg'));
+        $this->assertEquals(8.0, (float) $updated->json('lot.remaining_weight_kg'));
+        $this->assertEquals(20.0, (float) $updated->json('lot.shrinkage_percent'));
+        $this->assertEquals(1800.0, (float) $updated->json('lot.total_cost_mxn'));
+        $this->assertEquals(225.0, (float) $updated->json('lot.cost_per_kg_mxn'));
+        $this->assertTrue((bool) $updated->json('lot.can_edit'));
+        $this->assertSame(1, BusinessExpense::where('category', 'cafe')->count());
+        $this->assertDatabaseHas('business_expenses', [
+            'id' => $expenseId,
+            'amount_mxn' => 1800.00,
+            'payment_method' => 'card',
+        ]);
+
+        // Desactivar gasto vinculado -> soft delete y business_expense_id null
+        $detached = $this->withToken($this->adminToken)->patchJson("/api/v1/admin/inventory-panel/lots/{$lotId}", [
+            'category_label' => 'Premium',
+            'received_at' => '2026-12-28',
+            'lot_code' => '28122026',
+            'green_weight_kg' => 10,
+            'roasted_weight_kg' => 8,
+            'green_total_cost_mxn' => 1500,
+            'extra_cost_mxn' => 300,
+            'also_record_expense' => false,
+            'notes' => 'Sin gasto',
+        ])->assertOk();
+
+        $this->assertNull($detached->json('lot.business_expense_id'));
+        $this->assertSoftDeleted('business_expenses', ['id' => $expenseId]);
+
+        // Empacar 1 bolsa y verificar que ya no se puede editar
+        $t500 = AdminProductTariff::where('code', 'PREM-MOL-500G')->firstOrFail();
+        $this->withToken($this->adminToken)->postJson("/api/v1/admin/inventory-panel/lots/{$lotId}/pack", [
+            'packed_at' => '2026-12-28',
+            'items' => [['tariff_id' => $t500->id, 'quantity' => 1]],
+        ])->assertCreated();
+
+        $this->withToken($this->adminToken)->patchJson("/api/v1/admin/inventory-panel/lots/{$lotId}", [
+            'category_label' => 'Premium',
+            'received_at' => '2026-12-28',
+            'lot_code' => '28122026',
+            'roasted_weight_kg' => 9,
+            'green_total_cost_mxn' => 1600,
+        ])->assertStatus(422);
+    }
 }

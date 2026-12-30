@@ -352,8 +352,9 @@ class SubscriptionEngineService
         }
 
         $freeShippingThreshold = (float) OrderSetting::get('free_shipping_threshold_mxn', 999.00);
+        $baseShipping = (float) OrderSetting::get('base_shipping_cost_mxn', 150.00);
         $isFreeShipping = $itemsSubtotal >= $freeShippingThreshold;
-        $shippingTotal = $isFreeShipping ? 0.00 : 150.00;
+        $shippingTotal = $isFreeShipping ? 0.00 : $baseShipping;
         $shippingTax = $shippingTotal > 0 ? round($shippingTotal * 0.16, 2) : 0.00;
         $grandTotal = round($itemsSubtotal + $itemsTaxTotal + $shippingTotal + $shippingTax, 2);
 

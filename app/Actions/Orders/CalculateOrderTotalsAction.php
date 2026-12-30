@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Actions\Orders;
 
+use App\Enums\PaymentMethodTypeEnum;
 use App\Models\Cart;
 use App\Models\Coupon;
 use App\Models\OrderSetting;
@@ -16,8 +17,12 @@ class CalculateOrderTotalsAction
         protected PricingService $pricingService
     ) {}
 
-    public function execute(Cart $cart, ?User $user = null, ?float $quotedShippingCost = null): array
-    {
+    public function execute(
+        Cart $cart,
+        ?User $user = null,
+        ?float $quotedShippingCost = null,
+        ?PaymentMethodTypeEnum $paymentMethodType = null,
+    ): array {
         $cart->loadMissing(['items.variant.product', 'coupon']);
 
         $lines = [];
@@ -77,28 +82,42 @@ class CalculateOrderTotalsAction
 
         // 2. Descuentos por cupón
         $coupon = $cart->coupon;
-        $discountTotal = 0.0;
+        $couponDiscount = 0.0;
         $freeShippingFromCoupon = false;
 
         if ($coupon && $coupon->isValid($itemsSubtotal)) {
             if ($coupon->discount_type === 'percentage') {
-                $discountTotal = round($itemsSubtotal * ((float) $coupon->discount_value / 100), 2);
+                $couponDiscount = round($itemsSubtotal * ((float) $coupon->discount_value / 100), 2);
             } elseif ($coupon->discount_type === 'fixed_amount') {
-                $discountTotal = min($itemsSubtotal, (float) $coupon->discount_value);
+                $couponDiscount = min($itemsSubtotal, (float) $coupon->discount_value);
             } elseif ($coupon->discount_type === 'free_shipping') {
                 $freeShippingFromCoupon = true;
             }
 
-            if ($coupon->max_discount_mxn && $discountTotal > (float) $coupon->max_discount_mxn) {
-                $discountTotal = (float) $coupon->max_discount_mxn;
+            if ($coupon->max_discount_mxn && $couponDiscount > (float) $coupon->max_discount_mxn) {
+                $couponDiscount = (float) $coupon->max_discount_mxn;
             }
         }
 
+        // 2b. Incentivo opcional por pago con Transferencia SPEI (configurable desde Admin -> Costos y Tarifas)
+        $hasSubscription = collect($lines)->contains(fn (array $l): bool => (bool) ($l['is_subscription'] ?? false));
+        $speiDiscountPercent = max(0.0, min(50.0, (float) OrderSetting::get('spei_discount_percent', 0.0)));
+        $afterCouponSubtotal = max(0.0, $itemsSubtotal - $couponDiscount);
+        $speiPotentialDiscount = (! $hasSubscription && $speiDiscountPercent > 0)
+            ? round($afterCouponSubtotal * ($speiDiscountPercent / 100), 2)
+            : 0.0;
+        $speiAppliedDiscount = ($paymentMethodType === PaymentMethodTypeEnum::SpeiTransfer)
+            ? $speiPotentialDiscount
+            : 0.0;
+
+        $discountTotal = min($itemsSubtotal, round($couponDiscount + $speiAppliedDiscount, 2));
+
         // 3. Costo y regla de envío gratis
+        $defaultBaseShipping = (float) OrderSetting::get('base_shipping_cost_mxn', 150.00);
         $freeShippingThreshold = (float) OrderSetting::get('free_shipping_threshold_mxn', 999.00);
         $isFreeShipping = $freeShippingFromCoupon || ($itemsSubtotal >= $freeShippingThreshold);
 
-        $baseShipping = $quotedShippingCost !== null ? $quotedShippingCost : 150.00;
+        $baseShipping = $quotedShippingCost !== null ? $quotedShippingCost : $defaultBaseShipping;
         $shippingTotal = $isFreeShipping ? 0.00 : $baseShipping;
         
         // El envío causa 16% de IVA en México si tiene costo
@@ -117,6 +136,10 @@ class CalculateOrderTotalsAction
             'grand_total_mxn' => $grandTotal,
             'total_weight_grams' => round($totalWeightGrams, 2),
             'is_free_shipping' => $isFreeShipping,
+            'free_shipping_threshold_mxn' => round($freeShippingThreshold, 2),
+            'spei_discount_percent' => $speiDiscountPercent,
+            'spei_potential_discount_mxn' => $speiPotentialDiscount,
+            'spei_discount_applied_mxn' => $speiAppliedDiscount,
             'coupon_applied' => $coupon ? [
                 'code' => $coupon->code,
                 'discount_type' => $coupon->discount_type,

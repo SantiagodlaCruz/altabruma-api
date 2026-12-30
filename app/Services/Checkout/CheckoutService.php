@@ -56,8 +56,8 @@ class CheckoutService
         }
 
         return DB::transaction(function () use ($cart, $dto, $user) {
-            // 1. Recálculo riguroso de importes e impuestos
-            $totals = $this->calculateOrderTotalsAction->execute($cart, $user);
+            // 1. Recálculo riguroso de importes e impuestos (incluye incentivo SPEI si aplica)
+            $totals = $this->calculateOrderTotalsAction->execute($cart, $user, null, $dto->paymentMethodType);
 
             // 2. Generar número de orden
             $orderNumber = $this->generateOrderNumberAction->execute();
@@ -66,6 +66,14 @@ class CheckoutService
             $orderType = OrderTypeEnum::SingleB2C;
             if ($user && $user->price_list_id && $user->wholesale_approved_at) {
                 $orderType = OrderTypeEnum::WholesaleB2B;
+            }
+
+            $appliedSpeiPct = (float) ($totals['spei_discount_percent'] ?? 0.0);
+            $speiApplied = (float) ($totals['spei_discount_applied_mxn'] ?? 0.0) > 0;
+            $speiLabel = 'SPEI-' . rtrim(rtrim(number_format($appliedSpeiPct, 2, '.', ''), '0'), '.') . '%';
+            $couponSnapshot = $cart->coupon?->code;
+            if ($speiApplied) {
+                $couponSnapshot = $couponSnapshot ? "{$couponSnapshot}+{$speiLabel}" : $speiLabel;
             }
 
             // 3. Crear orden
@@ -78,7 +86,7 @@ class CheckoutService
                 'guest_phone' => $isGuest ? $dto->guestPhone : null,
                 'order_type' => $orderType,
                 'coupon_id' => $cart->coupon_id,
-                'coupon_code_snapshot' => $cart->coupon?->code,
+                'coupon_code_snapshot' => $couponSnapshot,
                 'status' => OrderStatusEnum::PendingPayment,
                 'subtotal_mxn' => $totals['subtotal_mxn'],
                 'discount_total_mxn' => $totals['discount_total_mxn'],

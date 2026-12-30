@@ -102,7 +102,8 @@ class CheckoutController extends Controller
                 payment: $payment,
                 gatewayChargeId: $details['charge_id'],
                 cardDetails: $details,
-                comment: 'Pago con tarjeta confirmado en Stripe.'
+                comment: 'Pago con tarjeta confirmado en Stripe.',
+                feeBreakdown: $details['fee_breakdown'] ?? null,
             );
         } else {
             if (! app()->environment(['local', 'testing'])) {
